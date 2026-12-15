@@ -684,6 +684,44 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
                 tc, contrapartida_financeira, total_repassado_obs, total_pago_para_rateio
             )
 
+        # O pagamento atribuído ao repasse nunca pode superar o total
+        # efetivamente depositado pelas OBs. Se o rateio produzir excedente,
+        # a diferença é atribuída à contrapartida como fonte complementar
+        # utilizada, ainda que não tenha sido identificada individualmente
+        # nos documentos de liquidação.
+        saldo_repasse_atual = numero(rateio_fontes.get("SALDO ESTIMADO DE REPASSE"))
+        pago_repasse_atual = numero(rateio_fontes.get("TOTAL PAGO ESTIMADO COM REPASSE"))
+        pago_contra_atual = numero(rateio_fontes.get("TOTAL PAGO ESTIMADO COM CONTRAPARTIDA"))
+        contra_pactuada_atual = numero(contrapartida_financeira)
+
+        if (
+            pd.notna(saldo_repasse_atual) and saldo_repasse_atual < 0
+            and pd.notna(pago_repasse_atual)
+            and pd.notna(pago_contra_atual)
+            and pd.notna(total_repassado_obs)
+        ):
+            excedente_repasse = round(abs(float(saldo_repasse_atual)), 2)
+            pago_repasse_ajustado = max(
+                0.0, min(float(pago_repasse_atual), float(total_repassado_obs))
+            )
+            diferenca_transferida = round(
+                float(pago_repasse_atual) - pago_repasse_ajustado, 2
+            )
+            pago_contra_ajustado = round(
+                float(pago_contra_atual) + diferenca_transferida, 2
+            )
+            rateio_fontes["TOTAL PAGO ESTIMADO COM REPASSE"] = pago_repasse_ajustado
+            rateio_fontes["TOTAL PAGO ESTIMADO COM CONTRAPARTIDA"] = pago_contra_ajustado
+            rateio_fontes["SALDO ESTIMADO DE REPASSE"] = 0.0
+            rateio_fontes["SALDO ESTIMADO DE CONTRAPARTIDA"] = (
+                round(float(contra_pactuada_atual) - pago_contra_ajustado, 2)
+                if pd.notna(contra_pactuada_atual) else float("nan")
+            )
+            rateio_fontes["STATUS DO RATEIO POR FONTE"] = (
+                str(rateio_fontes.get("STATUS DO RATEIO POR FONTE", ""))
+                + " | Excedente do repasse realocado para contrapartida não individualizada"
+            )
+
         if eh_controle_externo:
             pendente_pagamento = (
                 externo_tc.get("PENDENTE PAGAMENTO BASE APOS GLOSAS EXTERNO", float("nan"))
