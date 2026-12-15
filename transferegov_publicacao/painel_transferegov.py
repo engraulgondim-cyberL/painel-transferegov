@@ -23,12 +23,12 @@ COLUNA_TC = "Nº DO INSTRUMENTO"
 COLUNA_TIPO = "TIPO DE REGISTRO"
 
 CAMINHOS_PADRAO = [
-    PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
+    PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos_teste.xlsx",
     PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
     PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos_teste.xlsx",
-    PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos_teste.xlsx",
-    PASTA_APP / "consolidado_instrumentos.xlsx",
+    PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
     PASTA_APP / "consolidado_instrumentos_teste.xlsx",
+    PASTA_APP / "consolidado_instrumentos.xlsx",
 ]
 
 CAMINHOS_MEDICOES_EXTERNAS = [
