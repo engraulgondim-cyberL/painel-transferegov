@@ -2265,14 +2265,20 @@ with tab_geral:
         else:
             quantidade_integral = int(oportunidades_pagamento["SITUAÇÃO"].eq("INTEGRAL").sum())
             quantidade_parcial = int(oportunidades_pagamento["SITUAÇÃO"].eq("PARCIAL").sum())
-            total_saldo_disponivel = float(oportunidades_pagamento["SALDO DE REPASSE DISPONÍVEL"].sum())
-            total_capacidade = float(oportunidades_pagamento["CAPACIDADE ESTIMADA DE PAGAMENTO"].sum())
+            # A capacidade é calculada individualmente por TC. A soma abaixo é
+            # apenas um indicador consolidado de capacidade estimada, não um saldo
+            # compartilhado ou passível de transferência entre instrumentos.
+            total_capacidade_individual = float(
+                oportunidades_pagamento["CAPACIDADE ESTIMADA DE PAGAMENTO"].sum()
+            )
 
-            metrica1, metrica2, metrica3, metrica4 = st.columns(4)
+            metrica1, metrica2, metrica3 = st.columns(3)
             metrica1.metric("Obras com cobertura integral", quantidade_integral)
             metrica2.metric("Obras com cobertura parcial", quantidade_parcial)
-            metrica3.metric("Saldo de repasse disponível", moeda(total_saldo_disponivel))
-            metrica4.metric("Capacidade estimada de pagamento", moeda(total_capacidade))
+            metrica3.metric(
+                "Capacidade estimada de pagamento",
+                moeda(total_capacidade_individual),
+            )
 
             st.dataframe(
                 estilizar_oportunidades_pagamento(oportunidades_pagamento),
@@ -2282,11 +2288,14 @@ with tab_geral:
                 key="quadro_oportunidades_pagamento",
             )
             st.caption(
-                "A capacidade estimada converte o saldo de repasse disponível em valor total de medição, "
-                "considerando 100% de repasse quando não há contrapartida financeira, 99% para contrapartida "
-                "de 1% e 99,85% para contrapartida de 0,15%. A classificação não confirma a disponibilidade "
-                "da contrapartida nem substitui a conferência do saldo bancário e dos documentos da medição. "
-                "Os saldos pertencem a cada TC e não podem ser transferidos entre convênios."
+                "A disponibilidade é apurada isoladamente para cada TC: o saldo de um instrumento "
+                "não pode ser utilizado para pagar medições de outro. A coluna 'Saldo de repasse disponível' "
+                "apresenta o valor individual de cada convênio. O indicador 'Capacidade estimada de pagamento' é somente a soma aritmética das capacidades individuais, "
+                "não representa um saldo comum nem permite remanejamento entre instrumentos. "
+                "A capacidade considera 100% de repasse quando não há contrapartida financeira, "
+                "99% para contrapartida de 1% e 99,85% para contrapartida de 0,15%. A classificação "
+                "não confirma disponibilidade de contrapartida nem substitui a conferência do saldo "
+                "bancário e dos documentos de cada medição."
             )
 
     with st.expander("Conferências e qualidade da extração"):
