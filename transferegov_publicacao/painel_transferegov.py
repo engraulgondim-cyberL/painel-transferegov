@@ -1265,6 +1265,138 @@ def gerar_excel_individual(planilhas_por_aba):
     return buffer.getvalue()
 
 
+
+def gerar_excel_quadro_geral(planilhas_por_aba, colunas_monetarias_por_aba=None):
+    """Gera Excel dos quadros gerais, mantendo números, filtros e abas separadas."""
+    colunas_monetarias_por_aba = colunas_monetarias_por_aba or {}
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        for nome_aba, quadro in planilhas_por_aba.items():
+            df = quadro.copy() if quadro is not None else pd.DataFrame()
+            df.to_excel(writer, sheet_name=str(nome_aba)[:31], index=False)
+            ws = writer.book[str(nome_aba)[:31]]
+            ws.freeze_panes = "A2"
+            if ws.max_column and ws.max_row:
+                ws.auto_filter.ref = ws.dimensions
+                for celula in ws[1]:
+                    celula.font = celula.font.copy(bold=True, color="FFFFFF")
+                    celula.fill = __import__("openpyxl").styles.PatternFill(
+                        fill_type="solid", fgColor="243447"
+                    )
+                    celula.alignment = __import__("openpyxl").styles.Alignment(
+                        horizontal="center", vertical="center", wrap_text=True
+                    )
+                ws.row_dimensions[1].height = 32
+            monetarias = set(colunas_monetarias_por_aba.get(nome_aba, []))
+            for coluna_celulas in ws.columns:
+                letra = coluna_celulas[0].column_letter
+                nome_coluna = str(coluna_celulas[0].value or "")
+                maior = max(
+                    (len(str(c.value)) for c in coluna_celulas if c.value is not None),
+                    default=10,
+                )
+                ws.column_dimensions[letra].width = min(max(maior + 2, 12), 42)
+                for celula in coluna_celulas[1:]:
+                    if nome_coluna in monetarias and isinstance(celula.value, (int, float)):
+                        celula.number_format = 'R$ #,##0.00'
+                    elif "(%)" in nome_coluna and isinstance(celula.value, (int, float)):
+                        celula.number_format = '0.00"%"'
+                    elif isinstance(celula.value, (int, float)) and nome_coluna.upper().endswith(" (%)"):
+                        celula.number_format = '0.00"%"'
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
+def montar_linhas_pdf_quadro_geral(resumo_financeiro, gestao_pagamento, qualidade_extracao, filtros_texto):
+    """Organiza todos os quadros do painel geral em relatório PDF paisagem."""
+    linhas = [
+        ("PAINEL GERENCIAL TRANSFEREGOV — QUADRO GERAL", 16),
+        (f"Filtros aplicados: {filtros_texto or 'Nenhum — todos os convênios'}", 9),
+        (f"Convênios no resumo financeiro: {len(resumo_financeiro)}", 9),
+        ("", 8),
+        ("1. RESUMO FINANCEIRO — UM CONVÊNIO POR LINHA", 13),
+    ]
+    if resumo_financeiro is None or resumo_financeiro.empty:
+        linhas.append(("Nenhum convênio corresponde aos filtros aplicados.", 9))
+    else:
+        for _, r in resumo_financeiro.iterrows():
+            municipio = texto(r.get("Município"))
+            tc = texto(r.get("Convênio / TC"))
+            nome = texto(r.get("Nome"))
+            linhas.append((f"{municipio} — TC {tc} — {nome}", 10.5))
+            linhas.append((
+                f"Repasse pactuado: {moeda_apuracao(r.get('Repasse pactuado'))} | "
+                f"Contrapartida financeira: {moeda_apuracao(r.get('Contrapartida financeira'))}", 8.5
+            ))
+            linhas.append((
+                f"Empenhado: {moeda_apuracao(r.get('Empenhado'))} | "
+                f"Repassado (OBs): {moeda_apuracao(r.get('Repassado (OBs)'))} | "
+                f"Medido: {moeda_apuracao(r.get('Medido'))} | Glosas: {moeda_apuracao(r.get('Glosas'))}", 8.5
+            ))
+            linhas.append((
+                f"Pago apurado: {moeda_apuracao(r.get('Pago apurado'))} | "
+                f"Pago com repasse: {moeda_apuracao(r.get('Pago com repasse'))} | "
+                f"Pago com contrapartida: {moeda_apuracao(r.get('Pago com contrapartida'))}", 8.5
+            ))
+            linhas.append((
+                f"Saldo de repasse: {moeda_apuracao(r.get('Saldo de repasse'))} | "
+                f"Saldo de contrapartida: {moeda_apuracao(r.get('Saldo de contrapartida'))}", 8.5
+            ))
+            linhas.append((
+                f"Medição a pagar: {moeda_apuracao(r.get('Medição a pagar'))} | "
+                f"Repasse necessário: {moeda_apuracao(r.get('Repasse necessário'))}", 8.5
+            ))
+            linhas.append(("", 6))
+
+    linhas.extend([
+        ("2. GESTÃO DE DISPONIBILIDADE PARA PAGAMENTO", 13),
+        ("Verde = cobre integralmente a parcela de repasse necessária. Amarelo = cobre parcialmente.", 8.5),
+    ])
+    if gestao_pagamento is None or gestao_pagamento.empty:
+        linhas.append(("Nenhuma oportunidade de pagamento identificada para os filtros aplicados.", 9))
+    else:
+        for _, r in gestao_pagamento.iterrows():
+            situacao = texto(r.get("SITUAÇÃO"))
+            legenda = "VERDE — COBERTURA INTEGRAL" if situacao == "INTEGRAL" else "AMARELO — COBERTURA PARCIAL"
+            linhas.append((
+                f"[{legenda}] {texto(r.get('MUNICÍPIO'))} — TC {texto(r.get(COLUNA_TC))} — {texto(r.get('NOME'))}",
+                9.5,
+            ))
+            linhas.append((
+                f"Medição a pagar: {moeda_apuracao(r.get('MEDIÇÃO A PAGAR'))} | "
+                f"Repasse necessário: {moeda_apuracao(r.get('REPASSE NECESSÁRIO PARA QUITAR PENDÊNCIAS'))}", 8.5
+            ))
+            linhas.append((
+                f"Saldo de repasse disponível: {moeda_apuracao(r.get('SALDO DE REPASSE DISPONÍVEL'))} | "
+                f"Saldo de repasse a complementar: {moeda_apuracao(r.get('SALDO DE REPASSE A COMPLEMENTAR'))}", 8.5
+            ))
+            linhas.append(("", 6))
+
+    linhas.extend([
+        ("3. CONFERÊNCIAS E QUALIDADE DA EXTRAÇÃO", 13),
+        ("Esta seção reproduz os status operacionais do quadro geral para os mesmos convênios filtrados.", 8.5),
+    ])
+    if qualidade_extracao is None or qualidade_extracao.empty:
+        linhas.append(("Nenhum registro de conferência disponível.", 9))
+    else:
+        for _, r in qualidade_extracao.iterrows():
+            linhas.append((
+                f"{texto(r.get('MUNICÍPIO'))} — TC {texto(r.get(COLUNA_TC))} — {texto(r.get('NOME'))}", 9
+            ))
+            status_campos = [
+                f"Extração: {texto(r.get('STATUS DA EXTRAÇÃO')) or 'Não informado'}",
+                f"Empenhos: {texto(r.get('STATUS EMPENHOS')) or 'Não informado'}",
+                f"OBs: {texto(r.get('STATUS OBS')) or 'Não informado'}",
+                f"Medições: {texto(r.get('STATUS MEDIÇÕES')) or 'Não informado'}",
+                f"Documentos: {texto(r.get('STATUS DOCUMENTOS DE LIQUIDAÇÃO')) or 'Não informado'}",
+            ]
+            linhas.append((" | ".join(status_campos), 8))
+            if "Diferença OBs x GERCOMP" in qualidade_extracao.columns:
+                linhas.append((f"Diferença OBs x GERCOMP: {moeda_apuracao(r.get('Diferença OBs x GERCOMP'))}", 8))
+            linhas.append(("", 6))
+    return linhas
+
+
 def gerar_pdf_individual(titulo, linhas_relatorio):
     """Gera PDF textual paginado sem dependência externa, compatível com Streamlit Cloud."""
     largura_pagina, altura_pagina = 842, 595  # A4 paisagem
@@ -2575,13 +2707,26 @@ with tab_geral:
         "Os saldos são estimativas gerenciais e não substituem a conferência do extrato bancário."
     )
 
+    # O quadro de gestão recebe os mesmos filtros aplicados ao resumo financeiro.
+    tcs_filtrados = (
+        quadro_filtrado["Convênio / TC"].astype(str).drop_duplicates().tolist()
+        if "Convênio / TC" in quadro_filtrado.columns else []
+    )
+    oportunidades_todas = construir_oportunidades_pagamento(indicadores)
+    if oportunidades_todas.empty:
+        oportunidades_pagamento = oportunidades_todas.copy()
+    else:
+        oportunidades_pagamento = oportunidades_todas[
+            oportunidades_todas[COLUNA_TC].astype(str).isin(tcs_filtrados)
+        ].copy()
+
     with st.expander("Gestão de disponibilidade para pagamento", expanded=False):
         st.caption(
             "Identifica obras com medições pendentes e saldo estimado de repasse disponível. "
-            "A análise é feita individualmente para cada Termo de Compromisso (TC)."
+            "A análise é feita individualmente para cada Termo de Compromisso (TC). "
+            "Os mesmos filtros do resumo financeiro são aplicados a esta tabela."
         )
 
-        oportunidades_pagamento = construir_oportunidades_pagamento(indicadores)
         if oportunidades_pagamento.empty:
             st.info(
                 "Não há, nos dados apurados, obras com medição pendente e saldo positivo "
@@ -2628,15 +2773,86 @@ with tab_geral:
                 "do saldo bancário e dos documentos de cada medição."
             )
 
+    colunas_status = [
+        "MUNICÍPIO", COLUNA_TC, "NOME", "STATUS DA EXTRAÇÃO", "STATUS EMPENHOS",
+        "STATUS OBS", "STATUS MEDIÇÕES", "ORIGEM DAS MEDIÇÕES",
+        "STATUS DOCUMENTOS DE LIQUIDAÇÃO", "DIFERENÇA OBs X GERCOMP",
+    ]
+    status_view = indicadores[[c for c in colunas_status if c in indicadores.columns]].copy()
+    status_view.rename(columns={"DIFERENÇA OBs X GERCOMP": "Diferença OBs x GERCOMP"}, inplace=True)
+    if COLUNA_TC in status_view.columns:
+        status_view = status_view[status_view[COLUNA_TC].astype(str).isin(tcs_filtrados)].copy()
+
     with st.expander("Conferências e qualidade da extração"):
-        colunas_status = [
-            "MUNICÍPIO", COLUNA_TC, "NOME", "STATUS DA EXTRAÇÃO", "STATUS EMPENHOS",
-            "STATUS OBS", "STATUS MEDIÇÕES", "ORIGEM DAS MEDIÇÕES",
-            "STATUS DOCUMENTOS DE LIQUIDAÇÃO", "DIFERENÇA OBs X GERCOMP",
-        ]
-        status_view = indicadores[[c for c in colunas_status if c in indicadores.columns]].copy()
-        status_view.rename(columns={"DIFERENÇA OBs X GERCOMP": "Diferença OBs x GERCOMP"}, inplace=True)
         mostrar_tabela(status_view, ["Diferença OBs x GERCOMP"], 360)
+
+    # Exportação dos QUADROS GERAIS. Os arquivos reproduzem os filtros ativos,
+    # sem somar saldos entre TCs e sem agregar disponibilidade financeira.
+    colunas_monetarias_resumo = [
+        "Repasse pactuado", "Contrapartida financeira", "Empenhado", "Repassado (OBs)",
+        "Medido", "Glosas", "Pago apurado", "Pago com repasse", "Pago com contrapartida",
+        "Saldo de repasse", "Saldo de contrapartida", "Medição a pagar", "Repasse necessário",
+    ]
+    colunas_monetarias_gestao = [
+        "MEDIÇÃO A PAGAR", "REPASSE NECESSÁRIO PARA QUITAR PENDÊNCIAS",
+        "SALDO DE REPASSE DISPONÍVEL", "CAPACIDADE ESTIMADA DE PAGAMENTO",
+        "SALDO DE REPASSE A COMPLEMENTAR",
+    ]
+    planilhas_quadro_geral = {
+        "Resumo financeiro": quadro_filtrado,
+        "Gestão de pagamento": oportunidades_pagamento,
+        "Qualidade da extração": status_view,
+    }
+    excel_quadro_geral = gerar_excel_quadro_geral(
+        planilhas_quadro_geral,
+        {
+            "Resumo financeiro": colunas_monetarias_resumo,
+            "Gestão de pagamento": colunas_monetarias_gestao,
+            "Qualidade da extração": ["Diferença OBs x GERCOMP"],
+        },
+    )
+
+    filtros_ativos = []
+    if municipios_selecionados:
+        filtros_ativos.append("Municípios: " + ", ".join(municipios_selecionados))
+    if busca_tc.strip():
+        filtros_ativos.append(f"TC contém: {busca_tc.strip()}")
+    if busca_nome.strip():
+        filtros_ativos.append(f"Nome contém: {busca_nome.strip()}")
+    filtros_texto = " | ".join(filtros_ativos)
+    linhas_pdf_quadro_geral = montar_linhas_pdf_quadro_geral(
+        quadro_filtrado,
+        oportunidades_pagamento,
+        status_view,
+        filtros_texto,
+    )
+    pdf_quadro_geral = gerar_pdf_individual(
+        "Painel Gerencial TransfereGov — Quadro Geral",
+        linhas_pdf_quadro_geral,
+    )
+
+    st.markdown("**Exportar quadros do painel geral**")
+    st.caption(
+        "As exportações incluem o resumo financeiro, a gestão de disponibilidade para pagamento "
+        "e as conferências da extração. Os filtros aplicados acima são respeitados nos dois arquivos."
+    )
+    exp_excel, exp_pdf = st.columns(2)
+    exp_excel.download_button(
+        "Baixar quadros gerais em Excel",
+        data=excel_quadro_geral,
+        file_name="painel_transferegov_quadro_geral.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+        key="download_quadro_geral_excel",
+    )
+    exp_pdf.download_button(
+        "Baixar quadros gerais em PDF",
+        data=pdf_quadro_geral,
+        file_name="painel_transferegov_quadro_geral.pdf",
+        mime="application/pdf",
+        use_container_width=True,
+        key="download_quadro_geral_pdf",
+    )
 
 with tab_individual:
     st.subheader("Selecione um único convênio")
