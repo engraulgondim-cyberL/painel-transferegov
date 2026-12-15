@@ -513,9 +513,31 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
                 total_medido = 0.0
                 origem_medicao = "TransfereGov — nenhum valor medido apurado"
 
+        # Nas medições sob controle externo, o total de OBs pode incluir valores
+        # destinados a reajustes já pagos. Esses valores não pertencem à medição-base.
+        # Para comparar OBs com o acumulado-base, retiramos das OBs somente o
+        # reajuste efetivamente pago (não o reajuste apenas pendente).
+        total_repassado_para_medicao_base = total_repassado_obs
+        if status_med == "controle externo":
+            if (
+                pd.notna(total_repassado_obs)
+                and pd.notna(total_pago_reajuste_externo)
+            ):
+                total_repassado_para_medicao_base = max(
+                    0.0,
+                    float(total_repassado_obs) - float(total_pago_reajuste_externo),
+                )
+            else:
+                # Sem conferência completa dos pagamentos de reajuste, não é
+                # seguro afirmar quanto das OBs corresponde à medição-base.
+                total_repassado_para_medicao_base = float("nan")
+
         pendente_repassar = (
-            max(0.0, float(total_medido) - float(total_repassado_obs))
-            if pd.notna(total_medido) and pd.notna(total_repassado_obs)
+            max(
+                0.0,
+                float(total_medido) - float(total_repassado_para_medicao_base),
+            )
+            if pd.notna(total_medido) and pd.notna(total_repassado_para_medicao_base)
             else float("nan")
         )
 
@@ -552,11 +574,25 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
             total_pago_base_externo if eh_controle_externo else total_pago_documental
         )
 
+        # O pagamento principal continua sendo somente o da medição-base.
+        # Porém, para conciliar o total das OBs com o dinheiro efetivamente pago,
+        # o rateio também precisa considerar os reajustes já pagos em trilha separada.
+        total_pago_para_rateio = total_pago_considerado
+        if eh_controle_externo:
+            total_pago_para_rateio = (
+                float(total_pago_considerado) + float(total_pago_reajuste_externo)
+                if (
+                    pd.notna(total_pago_considerado)
+                    and pd.notna(total_pago_reajuste_externo)
+                )
+                else float("nan")
+            )
+
         # Rateio por fonte somente com percentuais expressamente confirmados.
         # O TC 974759 possui contrapartida, mas ainda não tem taxa fixa confirmada;
         # nesse caso o painel preserva o total pago, mas não inventa a distribuição.
         rateio_fontes = calcular_rateio_por_fonte(
-            tc, contrapartida_financeira, total_repassado_obs, total_pago_considerado
+            tc, contrapartida_financeira, total_repassado_obs, total_pago_para_rateio
         )
 
         if eh_controle_externo:
@@ -607,6 +643,7 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
             "TOTAL EMPENHADO": total_empenhado,
             "SALDO A EMPENHAR": saldo_empenhar,
             "TOTAL REPASSADO (SOMA DAS OBs)": total_repassado_obs,
+            "TOTAL REPASSADO PARA MEDIÇÃO-BASE": total_repassado_para_medicao_base,
             "TOTAL OBs EXTRAÍDAS": total_obs_todas,
             "OBs AGUARDANDO EMISSÃO": total_obs_pendentes,
             "VALOR DESEMBOLSADO GERCOMP": valor_gercomp,
@@ -1272,12 +1309,10 @@ with tab_geral:
         "TOTAL MEDIDO",
         "TOTAL GLOSADO",
         "TOTAL PAGO (CONSIDERADO)",
-        "PERCENTUAL CONTRAPARTIDA FINANCEIRA (%)",
         "TOTAL PAGO ESTIMADO COM REPASSE",
         "TOTAL PAGO ESTIMADO COM CONTRAPARTIDA",
         "SALDO ESTIMADO DE REPASSE",
         "SALDO ESTIMADO DE CONTRAPARTIDA",
-        "STATUS DO RATEIO POR FONTE",
         "PENDENTE DE REPASSE (MEDIDO - OBs)",
         "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)",
     ]
@@ -1295,12 +1330,10 @@ with tab_geral:
         "TOTAL MEDIDO": "Total medido",
         "TOTAL GLOSADO": "Total glosado",
         "TOTAL PAGO (CONSIDERADO)": "Total pago apurado",
-        "PERCENTUAL CONTRAPARTIDA FINANCEIRA (%)": "Percentual da contrapartida",
         "TOTAL PAGO ESTIMADO COM REPASSE": "Pago estimado com repasse",
         "TOTAL PAGO ESTIMADO COM CONTRAPARTIDA": "Pago estimado com contrapartida",
         "SALDO ESTIMADO DE REPASSE": "Saldo estimado de repasse",
         "SALDO ESTIMADO DE CONTRAPARTIDA": "Saldo estimado de contrapartida",
-        "STATUS DO RATEIO POR FONTE": "Situação do rateio",
         "PENDENTE DE REPASSE (MEDIDO - OBs)": "Saldo de medição sem cobertura de repasse",
         "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)": "Saldo de medição a pagar",
     }
@@ -1321,17 +1354,12 @@ with tab_geral:
     ]:
         if coluna in quadro.columns:
             quadro[coluna] = quadro[coluna].apply(moeda_apuracao)
-    if "Percentual da contrapartida" in quadro.columns:
-        quadro["Percentual da contrapartida"] = quadro["Percentual da contrapartida"].apply(percentual_preciso)
     mostrar_tabela(quadro, colunas_valores, max(420, min(680, 36 * len(quadro) + 45)))
 
     st.caption(
-        "Critérios: os saldos de repasse e de contrapartida são apresentados separadamente. "
-        "O rateio dos pagamentos só é calculado quando há percentual de contrapartida confirmado "
-        "na configuração do painel; quando não há percentual definido, os valores por fonte ficam "
-        "como 'Não apurado', sem rateio presumido. O cálculo considera, como premissa gerencial, "
-        "o depósito integral da contrapartida no início do contrato. Os saldos são estimativas e "
-        "não substituem a conferência do extrato bancário. Os reajustes permanecem fora desses cálculos."
+        "Os indicadores do quadro geral apresentam os valores consolidados individualmente por instrumento. "
+        "Os detalhes de rateio por fonte permanecem disponíveis na análise individual. "
+        "Os saldos são estimativas gerenciais e não substituem a conferência do extrato bancário."
     )
 
     with st.expander("Conferências e qualidade da extração"):
@@ -1551,6 +1579,7 @@ with tab_individual:
             quadro_obra = pd.DataFrame([
                 {"Indicador": "Valor total contratado / referência", "Valor": moeda(indicador.get("VALOR TOTAL DA OBRA"))},
                 {"Indicador": "Total medido — último acumulado da medição-base (bruto)", "Valor": moeda(indicador.get("TOTAL MEDIDO BASE"))},
+                {"Indicador": "OBs atribuídas às medições-base (OBs menos reajustes pagos)", "Valor": moeda_apuracao(indicador.get("TOTAL REPASSADO PARA MEDIÇÃO-BASE"))},
                 {"Indicador": "Total glosado nas medições", "Valor": moeda(indicador.get("TOTAL GLOSADO"))},
                 {"Indicador": "Valor devido após glosas", "Valor": moeda(indicador.get("VALOR DEVIDO APÓS GLOSAS"))},
                 {"Indicador": "Execução física — sem reajustes", "Valor": percentual(indicador.get("EXECUÇÃO FÍSICA (%)"))},
@@ -1604,7 +1633,10 @@ with tab_individual:
                     "O painel soma somente o último acumulado de cada combinação "
                     "de CTEF, lote e submeta. As glosas são somadas nas linhas das "
                     "medições correspondentes e abatidas do valor devido e da pendência "
-                    "de pagamento. A execução física continua considerando o valor medido bruto."
+                    "de pagamento. Para apurar a cobertura da medição-base, as OBs são "
+                    "descontadas dos reajustes efetivamente pagos, pois estes não integram "
+                    "o acumulado da medição-base. A execução física continua considerando "
+                    "o valor medido bruto."
                 )
             else:
                 st.warning(
