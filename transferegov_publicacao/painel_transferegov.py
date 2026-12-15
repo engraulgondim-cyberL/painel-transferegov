@@ -89,6 +89,33 @@ st.markdown(
             background: #202833; margin: 5px 0 12px 0;
         }
         div[data-testid="stDataFrame"] {border: 1px solid #3b4655; border-radius: 8px;}
+        .quadro-geral-scroll {
+            width: 100%; max-height: 680px; overflow: auto;
+            border: 1px solid #3b4655; border-radius: 8px;
+        }
+        table.quadro-geral-tabela {
+            width: 100%; min-width: 1500px; table-layout: fixed;
+            border-collapse: collapse; font-size: 12px;
+        }
+        .quadro-geral-tabela thead th {
+            position: sticky; top: 0; z-index: 2;
+            height: 76px; min-height: 76px; padding: 10px 7px;
+            background: #202833; color: #f8fafc;
+            border: 1px solid #3b4655; font-weight: 700;
+            text-align: center; vertical-align: middle;
+            white-space: normal; overflow-wrap: anywhere;
+            word-break: normal; line-height: 1.15;
+        }
+        .quadro-geral-tabela tbody td {
+            padding: 8px 7px; border: 1px solid #3b4655;
+            color: inherit; text-align: center; vertical-align: middle;
+            white-space: normal; overflow-wrap: anywhere;
+        }
+        .quadro-geral-tabela th:nth-child(1), .quadro-geral-tabela td:nth-child(1) {width: 115px;}
+        .quadro-geral-tabela th:nth-child(2), .quadro-geral-tabela td:nth-child(2) {width: 100px;}
+        .quadro-geral-tabela th:nth-child(3), .quadro-geral-tabela td:nth-child(3) {
+            width: 200px; text-align: left;
+        }
         div[data-testid="stTabs"] button {font-weight: 600;}
     </style>
     """,
@@ -240,6 +267,25 @@ def mostrar_tabela(df, colunas_moeda=None, altura=420):
         use_container_width=True,
         hide_index=True,
         height=altura,
+    )
+
+
+def mostrar_quadro_geral(df, colunas_moeda=None):
+    """Exibe o quadro geral com cabeçalhos altos, compactos e quebrados em linhas."""
+    if df is None or df.empty:
+        st.info("Não há registros para exibir.")
+        return
+    quadro_formatado = formatar_tabela(df, colunas_moeda)
+    tabela_html = quadro_formatado.to_html(
+        index=False,
+        escape=True,
+        border=0,
+        classes="quadro-geral-tabela",
+        justify="center",
+    )
+    st.markdown(
+        f'<div class="quadro-geral-scroll">{tabela_html}</div>',
+        unsafe_allow_html=True,
     )
 
 
@@ -578,10 +624,17 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
                 # seguro afirmar quanto das OBs corresponde à medição-base.
                 total_repassado_para_medicao_base = float("nan")
 
+        # O saldo sem cobertura considera o valor medido líquido das glosas.
+        # Assim, uma glosa reduz o montante que ainda precisa ser coberto por OBs.
+        glosa_para_pendencia = numero(total_glosado_externo)
+        if pd.isna(glosa_para_pendencia):
+            glosa_para_pendencia = 0.0
         pendente_repassar = (
             max(
                 0.0,
-                float(total_medido) - float(total_repassado_para_medicao_base),
+                float(total_medido)
+                - float(total_repassado_para_medicao_base)
+                - float(glosa_para_pendencia),
             )
             if pd.notna(total_medido) and pd.notna(total_repassado_para_medicao_base)
             else float("nan")
@@ -1918,7 +1971,6 @@ with tab_geral:
         "MUNICÍPIO",
         COLUNA_TC,
         "NOME",
-        "OBJETO",
         "VALOR DE REPASSE",
         "CONTRAPARTIDA FINANCEIRA PACTUADA",
         "TOTAL EMPENHADO",
@@ -1939,20 +1991,19 @@ with tab_geral:
         "MUNICÍPIO": "Município",
         "Nº DO INSTRUMENTO": "Convênio / TC",
         "NOME": "Nome",
-        "OBJETO": "Objeto",
         "VALOR DE REPASSE": "Repasse pactuado",
-        "CONTRAPARTIDA FINANCEIRA PACTUADA": "Contrapartida financeira pactuada",
-        "TOTAL EMPENHADO": "Valor empenhado",
-        "TOTAL REPASSADO (SOMA DAS OBs)": "Total desembolsado",
-        "TOTAL MEDIDO": "Total medido",
-        "TOTAL GLOSADO": "Total glosado",
-        "TOTAL PAGO (CONSIDERADO)": "Total pago apurado",
-        "TOTAL PAGO ESTIMADO COM REPASSE": "Pago estimado com repasse",
-        "TOTAL PAGO ESTIMADO COM CONTRAPARTIDA": "Pago estimado com contrapartida",
-        "SALDO ESTIMADO DE REPASSE": "Saldo estimado de repasse",
-        "SALDO ESTIMADO DE CONTRAPARTIDA": "Saldo estimado de contrapartida",
-        "PENDENTE DE REPASSE (MEDIDO - OBs)": "Saldo de medição sem cobertura de repasse",
-        "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)": "Saldo de medição a pagar",
+        "CONTRAPARTIDA FINANCEIRA PACTUADA": "Contrapartida financeira",
+        "TOTAL EMPENHADO": "Empenhado",
+        "TOTAL REPASSADO (SOMA DAS OBs)": "Repassado (OBs)",
+        "TOTAL MEDIDO": "Medido",
+        "TOTAL GLOSADO": "Glosas",
+        "TOTAL PAGO (CONSIDERADO)": "Pago apurado",
+        "TOTAL PAGO ESTIMADO COM REPASSE": "Pago com repasse",
+        "TOTAL PAGO ESTIMADO COM CONTRAPARTIDA": "Pago com contrapartida",
+        "SALDO ESTIMADO DE REPASSE": "Saldo de repasse",
+        "SALDO ESTIMADO DE CONTRAPARTIDA": "Saldo de contrapartida",
+        "PENDENTE DE REPASSE (MEDIDO - OBs)": "Medição sem cobertura",
+        "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)": "Medição a pagar",
     }
     quadro.rename(columns=mapa_nomes, inplace=True)
     colunas_valores = [
@@ -1971,7 +2022,7 @@ with tab_geral:
     ]:
         if coluna in quadro.columns:
             quadro[coluna] = quadro[coluna].apply(moeda_apuracao)
-    mostrar_tabela(quadro, colunas_valores, max(420, min(680, 36 * len(quadro) + 45)))
+    mostrar_quadro_geral(quadro, colunas_valores)
 
     st.caption(
         "Os indicadores do quadro geral apresentam os valores consolidados individualmente por instrumento. "
