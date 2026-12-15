@@ -10,6 +10,9 @@ from pathlib import Path
 from datetime import timezone, timedelta
 from zoneinfo import ZoneInfo
 import io
+import itertools
+import re
+import textwrap
 import unicodedata
 
 import pandas as pd
@@ -1017,6 +1020,329 @@ def estilizar_oportunidades_pagamento(df):
     if "COBERTURA DO REPASSE (%)" in df.columns:
         formatos["COBERTURA DO REPASSE (%)"] = lambda v: f"{numero(v):.1f}%".replace(".", ",")
     return df.style.apply(cor_linha, axis=1).format(formatos, na_rep="Não apurado")
+
+
+
+def data_fim_periodo(valor):
+    """Extrai a última data de um período como '01/01/2026 a 31/01/2026'."""
+    bruto = texto(valor)
+    datas = re.findall(r"\d{1,2}/\d{1,2}/\d{2,4}", bruto)
+    if datas:
+        return pd.to_datetime(datas[-1], dayfirst=True, errors="coerce")
+    return pd.to_datetime(bruto, dayfirst=True, errors="coerce")
+
+
+def construir_conciliacao_medicoes_documentos(medicoes, documentos, controle_externo=False):
+    """Cruza medições e liquidações por valor/data, sem tratar hipótese como prova.
+
+    No TransfereGov, a extração de documentos não contém chave direta de medição,
+    CTEF ou submeta. Assim, as associações por soma de valores são candidatas e
+    precisam de validação com nota fiscal/OB. Para controle externo, o status de
+    pagamento declarado na planilha de medições é preservado separadamente.
+    """
+    colunas_saida = [
+        "NÚMERO DA MEDIÇÃO", "PERÍODO DA MEDIÇÃO", "CTEF / CONTRATO",
+        "SUBMETA / OBJETO", "VALOR MEDIDO NO PERÍODO (R$)", "GLOSA (R$)",
+        "VALOR DEVIDO APÓS GLOSA (R$)", "PAGO INFORMADO NO CONTROLE (R$)",
+        "STATUS DE PAGAMENTO DA MEDIÇÃO", "DOCUMENTOS COM VALOR COMPATÍVEL",
+        "TOTAL DOS DOCUMENTOS CANDIDATOS (R$)", "DIFERENÇA PARA O VALOR DEVIDO (R$)",
+        "RESULTADO DO CRUZAMENTO",
+    ]
+    if medicoes is None or medicoes.empty:
+        return pd.DataFrame(columns=colunas_saida), pd.DataFrame()
+
+    med = medicoes.copy().reset_index(drop=True)
+    docs = documentos.copy().reset_index(drop=True) if documentos is not None else pd.DataFrame()
+
+    col_valor_med = coluna_existente(med, [
+        "VALOR MEDIDO NO PERÍODO (R$)", "EMPRESA - PERÍODO (R$)",
+        "VALOR DA MEDIÇÃO (R$)", "VALOR MEDIDO (R$)",
+    ])
+    col_num = coluna_existente(med, ["NÚMERO DA MEDIÇÃO", "Nº DA MEDIÇÃO", "NUMERO DA MEDICAO"])
+    col_periodo = coluna_existente(med, ["PERÍODO DA MEDIÇÃO", "PERÍODO", "DATA DA MEDIÇÃO"])
+    col_ctef = coluna_existente(med, ["CTEF / CONTRATO", "CTEF", "CONTRATO"])
+    col_submeta = coluna_existente(med, ["SUBMETA / OBJETO", "SUBMETA", "OBJETO DA SUBMETA"])
+    col_status = coluna_existente(med, ["SITUAÇÃO DA MEDIÇÃO", "STATUS DA MEDIÇÃO"])
+    col_glosa = coluna_existente(med, ["GLOSAS (R$)", "GLOSA (R$)", "VALOR GLOSADO (R$)", "GLOSA CONSIDERADA (R$)"])
+    col_pago_externo = coluna_existente(med, ["PAGO DA MEDIÇÃO CALCULADO (R$)"])
+    col_conferencia = coluna_existente(med, ["CONFERÊNCIA DO PAGAMENTO BASE"])
+
+    col_doc_valor = coluna_existente(docs, [
+        "VALOR CONSIDERADO NO TOTAL PAGO (R$)",
+        "VALOR BRUTO DO DOCUMENTO (R$)",
+        "VALOR ORIGINAL DO DOCUMENTO (R$)",
+    ]) if not docs.empty else None
+    col_doc_status = coluna_existente(docs, ["STATUS DO DOCUMENTO"])
+    col_doc_considerar = coluna_existente(docs, ["CONSIDERAR NO TOTAL PAGO"])
+    col_doc_numero = coluna_existente(docs, ["NÚMERO DO DOCUMENTO"])
+    col_doc_id = coluna_existente(docs, ["ID DOCUMENTO DE LIQUIDAÇÃO"])
+    col_doc_data = coluna_existente(docs, ["DATA DE EMISSÃO DO DOCUMENTO"])
+    col_doc_tipo = coluna_existente(docs, ["TIPO DO DOCUMENTO"])
+
+    docs_elegiveis = []
+    if not docs.empty and col_doc_valor:
+        for idx, linha in docs.iterrows():
+            valor_doc = numero(linha.get(col_doc_valor))
+            elegivel = pd.notna(valor_doc) and valor_doc > 0
+            if col_doc_status:
+                elegivel = elegivel and chave(linha.get(col_doc_status)) == "ativo"
+            if col_doc_considerar:
+                elegivel = elegivel and chave(linha.get(col_doc_considerar)) in {"sim", "s", "true", "1"}
+            if not elegivel:
+                continue
+            data_doc = pd.to_datetime(linha.get(col_doc_data), dayfirst=True, errors="coerce") if col_doc_data else pd.NaT
+            identificacao = texto(linha.get(col_doc_numero)) if col_doc_numero else ""
+            if col_doc_id and texto(linha.get(col_doc_id)):
+                identificacao = f"{identificacao} (ID {texto(linha.get(col_doc_id))})".strip()
+            docs_elegiveis.append({
+                "idx": int(idx), "valor": round(float(valor_doc), 2),
+                "data": data_doc, "identificacao": identificacao or f"Linha {idx + 1}",
+                "tipo": texto(linha.get(col_doc_tipo)) if col_doc_tipo else "",
+            })
+
+    medidas_trabalho = []
+    for idx, linha in med.iterrows():
+        valor_periodo = numero(linha.get(col_valor_med)) if col_valor_med else float("nan")
+        glosa = numero(linha.get(col_glosa)) if col_glosa else 0.0
+        if pd.isna(glosa):
+            glosa = 0.0
+        devido = max(float(valor_periodo) - float(glosa), 0.0) if pd.notna(valor_periodo) else float("nan")
+        pago = numero(linha.get(col_pago_externo)) if col_pago_externo else float("nan")
+        status_medicao = chave(linha.get(col_status)) if col_status else ""
+        conferência = chave(linha.get(col_conferencia)) if col_conferencia else ""
+
+        if controle_externo and col_pago_externo:
+            if pd.isna(pago) or "incompleto" in conferência or "nao apurado" in conferência:
+                status_pagamento = "NÃO APURADO NO CONTROLE"
+            elif pd.notna(devido) and pago >= devido - 0.01:
+                status_pagamento = "PAGA — CONTROLE EXTERNO"
+            elif pago > 0:
+                status_pagamento = "PARCIAL — CONTROLE EXTERNO"
+            else:
+                status_pagamento = "PENDENTE — CONTROLE EXTERNO"
+        elif status_medicao in {"pago", "paga", "quitado", "quitada", "liquidado", "liquidada"}:
+            status_pagamento = "STATUS DO PORTAL INDICA PAGO"
+        else:
+            status_pagamento = "NÃO CONFIRMADO PELO STATUS DA MEDIÇÃO"
+
+        medidas_trabalho.append({
+            "idx": int(idx),
+            "numero": texto(linha.get(col_num)) if col_num else "",
+            "periodo": texto(linha.get(col_periodo)) if col_periodo else "",
+            "fim_periodo": data_fim_periodo(linha.get(col_periodo)) if col_periodo else pd.NaT,
+            "ctef": texto(linha.get(col_ctef)) if col_ctef else "",
+            "submeta": texto(linha.get(col_submeta)) if col_submeta else "",
+            "valor": float(valor_periodo) if pd.notna(valor_periodo) else float("nan"),
+            "glosa": float(glosa),
+            "devido": float(devido) if pd.notna(devido) else float("nan"),
+            "pago": float(pago) if pd.notna(pago) else float("nan"),
+            "status": status_pagamento,
+        })
+
+    # Gera combinações de 1 a 3 documentos por valor. Uma combinação só vira
+    # candidata se for única dentro da tolerância e os documentos não forem
+    # reutilizados em outra medição.
+    candidatos = []
+    for medicao in medidas_trabalho:
+        alvo = medicao["devido"]
+        if pd.isna(alvo) or alvo <= 0 or not docs_elegiveis:
+            continue
+        fim = medicao["fim_periodo"]
+        docs_data = []
+        for doc in docs_elegiveis:
+            if pd.notna(fim) and pd.notna(doc["data"]):
+                dias = (doc["data"] - fim).days
+                if dias < -5 or dias > 180:
+                    continue
+            docs_data.append(doc)
+        # Para bases grandes, mantém o cruzamento computacionalmente limitado a
+        # documentos individuais; nunca faz combinações potencialmente lentas.
+        tamanho_maximo = 3 if len(docs_data) <= 35 else 1
+        tolerancia = max(0.50, float(alvo) * 0.00005)  # 0,005% do devido ou R$ 0,50.
+        combinacoes_validas = []
+        for tamanho in range(1, min(tamanho_maximo, len(docs_data)) + 1):
+            for combo in itertools.combinations(docs_data, tamanho):
+                soma = round(sum(d["valor"] for d in combo), 2)
+                diferenca = abs(soma - float(alvo))
+                if diferenca <= tolerancia:
+                    combinacoes_validas.append((diferenca, tamanho, combo, soma))
+        combinacoes_validas.sort(key=lambda x: (x[0], x[1]))
+        if combinacoes_validas:
+            melhor = combinacoes_validas[0]
+            empatadas = [c for c in combinacoes_validas if abs(c[0] - melhor[0]) <= 0.01 and c[1] == melhor[1]]
+            candidatos.append({
+                "medicao_idx": medicao["idx"], "erro": melhor[0],
+                "combo": melhor[2], "soma": melhor[3],
+                "ambiguo": len(empatadas) > 1,
+            })
+
+    candidatos.sort(key=lambda c: (c["erro"], len(c["combo"])))
+    atribuicoes = {}
+    documentos_usados = set()
+    for cand in candidatos:
+        if cand["ambiguo"]:
+            atribuicoes[cand["medicao_idx"]] = ("AMBÍGUO — MAIS DE UMA COMBINAÇÃO POR VALOR", cand["combo"], cand["soma"])
+            continue
+        ids_docs = {d["idx"] for d in cand["combo"]}
+        if ids_docs.intersection(documentos_usados):
+            atribuicoes[cand["medicao_idx"]] = ("CONFLITO — DOCUMENTO CANDIDATO JÁ VINCULADO", cand["combo"], cand["soma"])
+            continue
+        documentos_usados.update(ids_docs)
+        atribuicoes[cand["medicao_idx"]] = ("CORRESPONDÊNCIA CANDIDATA POR VALOR/DATA", cand["combo"], cand["soma"])
+
+    saida = []
+    for medicao in medidas_trabalho:
+        atribuicao = atribuicoes.get(medicao["idx"])
+        if atribuicao:
+            resultado, combo, total_docs = atribuicao
+            docs_texto = "; ".join(d["identificacao"] for d in combo)
+            diferenca = round(float(medicao["devido"]) - float(total_docs), 2)
+        else:
+            resultado = "SEM CORRESPONDÊNCIA AUTOMÁTICA"
+            docs_texto = ""
+            total_docs = float("nan")
+            diferenca = float("nan")
+        saida.append({
+            "NÚMERO DA MEDIÇÃO": medicao["numero"],
+            "PERÍODO DA MEDIÇÃO": medicao["periodo"],
+            "CTEF / CONTRATO": medicao["ctef"],
+            "SUBMETA / OBJETO": medicao["submeta"],
+            "VALOR MEDIDO NO PERÍODO (R$)": medicao["valor"],
+            "GLOSA (R$)": medicao["glosa"],
+            "VALOR DEVIDO APÓS GLOSA (R$)": medicao["devido"],
+            "PAGO INFORMADO NO CONTROLE (R$)": medicao["pago"],
+            "STATUS DE PAGAMENTO DA MEDIÇÃO": medicao["status"],
+            "DOCUMENTOS COM VALOR COMPATÍVEL": docs_texto,
+            "TOTAL DOS DOCUMENTOS CANDIDATOS (R$)": total_docs,
+            "DIFERENÇA PARA O VALOR DEVIDO (R$)": diferenca,
+            "RESULTADO DO CRUZAMENTO": resultado,
+        })
+
+    cruzamento = pd.DataFrame(saida, columns=colunas_saida)
+    docs_vinculados = {
+        d["idx"]
+        for _, (resultado_vinculo, combo, _) in atribuicoes.items()
+        if resultado_vinculo == "CORRESPONDÊNCIA CANDIDATA POR VALOR/DATA"
+        for d in combo
+    }
+    docs_sem_vinculo = docs.drop(index=list(docs_vinculados), errors="ignore").copy() if not docs.empty else pd.DataFrame()
+    return cruzamento, docs_sem_vinculo
+
+
+def gerar_excel_individual(planilhas_por_aba):
+    """Gera um arquivo Excel com abas de resumo, medições, documentos e base."""
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        for nome_aba, quadro in planilhas_por_aba.items():
+            if quadro is None:
+                continue
+            df = quadro.copy()
+            if df.empty and nome_aba not in {"Resumo", "Indicadores"}:
+                continue
+            # Remove timezone de datas antes de gravar no Excel.
+            for coluna in df.columns:
+                if pd.api.types.is_datetime64tz_dtype(df[coluna]):
+                    df[coluna] = df[coluna].dt.tz_localize(None)
+            df.to_excel(writer, sheet_name=str(nome_aba)[:31], index=False)
+            ws = writer.book[str(nome_aba)[:31]]
+            ws.freeze_panes = "A2"
+            if ws.max_column and ws.max_row:
+                ws.auto_filter.ref = ws.dimensions
+            for coluna_celulas in ws.columns:
+                letra = coluna_celulas[0].column_letter
+                maior = max((len(str(c.value)) for c in coluna_celulas if c.value is not None), default=10)
+                ws.column_dimensions[letra].width = min(max(maior + 2, 12), 48)
+            for celulas in ws.iter_rows(min_row=2):
+                for celula in celulas:
+                    cabecalho = str(ws.cell(row=1, column=celula.column).value or "")
+                    if "(R$)" in cabecalho and isinstance(celula.value, (int, float)):
+                        celula.number_format = 'R$ #,##0.00'
+                    elif "(%)" in cabecalho and isinstance(celula.value, (int, float)):
+                        # Os percentuais do painel são armazenados como 1,00 para 1%,
+                        # não como fração 0,01; o formato literal evita multiplicar por 100.
+                        celula.number_format = '0.00"%"'
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
+def gerar_pdf_individual(titulo, linhas_relatorio):
+    """Gera PDF textual paginado sem dependência externa, compatível com Streamlit Cloud."""
+    largura_pagina, altura_pagina = 842, 595  # A4 paisagem
+    linhas_formatadas = []
+    for item in linhas_relatorio:
+        texto_linha, tamanho = item if isinstance(item, tuple) else (item, 8.5)
+        limite = 142 if tamanho <= 9 else 105
+        partes = textwrap.wrap(str(texto_linha), width=limite, break_long_words=True, break_on_hyphens=False) or [""]
+        for parte in partes:
+            linhas_formatadas.append((parte, tamanho))
+    por_pagina = []
+    pagina_atual = []
+    y = 558
+    for linha, tamanho in linhas_formatadas:
+        espacamento = 18 if tamanho >= 12 else 12
+        if y - espacamento < 38:
+            por_pagina.append(pagina_atual)
+            pagina_atual = []
+            y = 558
+        pagina_atual.append((linha, tamanho, y))
+        y -= espacamento
+    if pagina_atual or not por_pagina:
+        por_pagina.append(pagina_atual)
+
+    def pdf_string(valor):
+        dados = str(valor).encode("cp1252", errors="replace")
+        saida = bytearray(b"(")
+        for byte in dados:
+            if byte in (40, 41, 92):
+                saida.extend(b"\\" + bytes([byte]))
+            elif byte < 32 or byte > 126:
+                saida.extend(f"\\{byte:03o}".encode("ascii"))
+            else:
+                saida.append(byte)
+        saida.extend(b")")
+        return bytes(saida)
+
+    objetos = []
+    def add_obj(conteudo):
+        objetos.append(conteudo)
+        return len(objetos)
+
+    id_catalogo = add_obj(b"<< /Type /Catalog /Pages 2 0 R >>")
+    id_paginas = add_obj(b"")
+    id_fonte = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    ids_paginas = []
+    total_paginas = len(por_pagina)
+    for numero_pagina, conteudo_linhas in enumerate(por_pagina, start=1):
+        comandos = [b"BT"]
+        comandos.append(b"/F1 8 Tf 1 0 0 1 790 20 Tm " + pdf_string(f"Página {numero_pagina}/{total_paginas}") + b" Tj")
+        for linha, tamanho, y in conteudo_linhas:
+            comandos.append(f"/F1 {tamanho:g} Tf 1 0 0 1 36 {y:g} Tm ".encode("ascii") + pdf_string(linha) + b" Tj")
+        comandos.append(b"ET")
+        stream = b"\n".join(comandos)
+        id_stream = add_obj(b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream")
+        id_pagina = add_obj(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {largura_pagina} {altura_pagina}] /Resources << /Font << /F1 {id_fonte} 0 R >> >> /Contents {id_stream} 0 R >>".encode("ascii")
+        )
+        ids_paginas.append(id_pagina)
+    kids = " ".join(f"{i} 0 R" for i in ids_paginas)
+    objetos[id_paginas - 1] = f"<< /Type /Pages /Kids [{kids}] /Count {total_paginas} >>".encode("ascii")
+
+    pdf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for numero_objeto, objeto in enumerate(objetos, start=1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{numero_objeto} 0 obj\n".encode("ascii"))
+        pdf.extend(objeto)
+        pdf.extend(b"\nendobj\n")
+    inicio_xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(objetos) + 1}\n".encode("ascii"))
+    pdf.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    pdf.extend(
+        f"trailer\n<< /Size {len(objetos) + 1} /Root {id_catalogo} 0 R >>\nstartxref\n{inicio_xref}\n%%EOF".encode("ascii")
+    )
+    return bytes(pdf)
 
 
 def data_mais_recente(df, coluna):
@@ -2402,12 +2728,27 @@ with tab_individual:
             f"{percentual(indicador.get('EXECUÇÃO FINANCEIRA DOCUMENTAL (%)'))}"
         )
 
-    tab_ficha, tab_financeiro, tab_obras, tab_reajustes, tab_documentos, tab_controle, tab_base = st.tabs([
+    # Bases por instrumento para a conciliação e os arquivos de exportação.
+    eh_controle_externo_individual = chave(ficha.get("STATUS MEDIÇÕES", "")) == "controle externo"
+    medicoes_individuais_exportacao = (
+        filtrar_tc(medicoes_externas, tc_selecionado)
+        if eh_controle_externo_individual
+        else linhas_tipo(dados, tc_selecionado, "MEDIÇÃO")
+    )
+    documentos_individuais_exportacao = linhas_tipo(dados, tc_selecionado, "DOCUMENTO DE LIQUIDAÇÃO")
+    conciliacao_medicoes_documentos, documentos_sem_vinculo = construir_conciliacao_medicoes_documentos(
+        medicoes_individuais_exportacao,
+        documentos_individuais_exportacao,
+        controle_externo=eh_controle_externo_individual,
+    )
+
+    tab_ficha, tab_financeiro, tab_obras, tab_reajustes, tab_documentos, tab_conciliacao, tab_controle, tab_base = st.tabs([
         "Ficha e situação",
         "Empenhos e OBs",
         "Obras e medições",
         "Reajustes — controle externo",
         "Documentos de liquidação",
+        "Medições x liquidações",
         "Controle de extração",
         "Dados operacionais",
     ])
@@ -2727,6 +3068,67 @@ with tab_individual:
         ]
         mostrar_tabela(documentos_exibicao, colunas_monetarias_docs, 460)
 
+    with tab_conciliacao:
+        st.markdown("**Conciliação individual entre medições e documentos de liquidação**")
+        st.caption(
+            "A análise considera somente documentos ativos e elegíveis para o total pago. "
+            "Como o documento extraído não possui campo próprio de número da medição, CTEF ou submeta, "
+            "o vínculo por valor/data é apresentado como candidato e exige conferência com a nota fiscal e a OB."
+        )
+        if conciliacao_medicoes_documentos.empty:
+            st.info("Não há medições suficientes para montar a conciliação deste instrumento.")
+        else:
+            if eh_controle_externo_individual:
+                pagas_controle = int(conciliacao_medicoes_documentos["STATUS DE PAGAMENTO DA MEDIÇÃO"].eq("PAGA — CONTROLE EXTERNO").sum())
+                parciais_controle = int(conciliacao_medicoes_documentos["STATUS DE PAGAMENTO DA MEDIÇÃO"].eq("PARCIAL — CONTROLE EXTERNO").sum())
+                pendentes_controle = int(conciliacao_medicoes_documentos["STATUS DE PAGAMENTO DA MEDIÇÃO"].eq("PENDENTE — CONTROLE EXTERNO").sum())
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Medições pagas — controle externo", pagas_controle)
+                c2.metric("Medições com pagamento parcial", parciais_controle)
+                c3.metric("Medições pendentes", pendentes_controle)
+            else:
+                correspondencias = int(conciliacao_medicoes_documentos["RESULTADO DO CRUZAMENTO"].eq("CORRESPONDÊNCIA CANDIDATA POR VALOR/DATA").sum())
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Medições analisadas", len(conciliacao_medicoes_documentos))
+                c2.metric("Correspondências candidatas", correspondencias)
+                c3.metric("Sem vínculo automático", len(conciliacao_medicoes_documentos) - correspondencias)
+            colunas_conciliacao = [
+                "NÚMERO DA MEDIÇÃO", "PERÍODO DA MEDIÇÃO", "CTEF / CONTRATO",
+                "SUBMETA / OBJETO", "VALOR MEDIDO NO PERÍODO (R$)", "GLOSA (R$)",
+                "VALOR DEVIDO APÓS GLOSA (R$)", "PAGO INFORMADO NO CONTROLE (R$)",
+                "STATUS DE PAGAMENTO DA MEDIÇÃO", "DOCUMENTOS COM VALOR COMPATÍVEL",
+                "TOTAL DOS DOCUMENTOS CANDIDATOS (R$)", "DIFERENÇA PARA O VALOR DEVIDO (R$)",
+                "RESULTADO DO CRUZAMENTO",
+            ]
+            colunas_conciliacao = [c for c in colunas_conciliacao if c in conciliacao_medicoes_documentos.columns]
+            mostrar_tabela(
+                conciliacao_medicoes_documentos[colunas_conciliacao],
+                [c for c in colunas_conciliacao if "(R$)" in c],
+                520,
+            )
+            if not eh_controle_externo_individual:
+                st.warning(
+                    "A extração do TransfereGov não informa diretamente qual documento quitou cada medição. "
+                    "A correspondência por valor/data é apenas uma indicação para conferência; não deve ser "
+                    "tratada isoladamente como comprovação de pagamento. Medições sem correspondência podem "
+                    "ter sido pagas por vários documentos, parcialmente ou em datas diferentes."
+                )
+            else:
+                st.caption(
+                    "Para este instrumento, o status de pagamento é calculado a partir da situação da medição "
+                    "e do valor de pagamento parcial informado na planilha externa. Os documentos compatíveis "
+                    "são uma conferência complementar, não substituem o controle externo."
+                )
+            if not documentos_sem_vinculo.empty:
+                with st.expander(f"Documentos sem correspondência automática ({len(documentos_sem_vinculo)})"):
+                    cols_sem_vinculo = [c for c in [
+                        "ID DOCUMENTO DE LIQUIDAÇÃO", "DATA DE EMISSÃO DO DOCUMENTO",
+                        "NÚMERO DO DOCUMENTO", "TIPO DO DOCUMENTO",
+                        "RAZÃO SOCIAL DO DOCUMENTO", "VALOR CONSIDERADO NO TOTAL PAGO (R$)",
+                        "VALOR BRUTO DO DOCUMENTO (R$)", "STATUS DO DOCUMENTO",
+                    ] if c in documentos_sem_vinculo.columns]
+                    mostrar_tabela(documentos_sem_vinculo[cols_sem_vinculo], [c for c in cols_sem_vinculo if "(R$)" in c], 320)
+
     with tab_controle:
         cols_controle = [c for c in [
             COLUNA_TC, "DATA DA EXTRAÇÃO",
@@ -2753,10 +3155,137 @@ with tab_individual:
         st.caption(f"{len(dados_tc)} registro(s) do convênio selecionado.")
         st.dataframe(dados_tc, use_container_width=True, hide_index=True, height=520)
 
+    # Exportações da análise individual: CSV (compatibilidade), Excel (abas) e PDF.
+    indicadores_exportaveis = [
+        ("Valor global", "VALOR GLOBAL"),
+        ("Valor de repasse pactuado", "VALOR DE REPASSE"),
+        ("Contrapartida financeira pactuada", "CONTRAPARTIDA FINANCEIRA PACTUADA"),
+        ("Total empenhado", "TOTAL EMPENHADO"),
+        ("Total repassado — OBs", "TOTAL REPASSADO (SOMA DAS OBs)"),
+        ("Total medido", "TOTAL MEDIDO"),
+        ("Total glosado", "TOTAL GLOSADO"),
+        ("Total pago apurado", "TOTAL PAGO (CONSIDERADO)"),
+        ("Pago estimado com repasse", "TOTAL PAGO ESTIMADO COM REPASSE"),
+        ("Pago estimado com contrapartida", "TOTAL PAGO ESTIMADO COM CONTRAPARTIDA"),
+        ("Saldo estimado de repasse", "SALDO ESTIMADO DE REPASSE"),
+        ("Saldo estimado de contrapartida", "SALDO ESTIMADO DE CONTRAPARTIDA"),
+        ("Medição a pagar", "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"),
+        ("Repasse necessário", "PENDENTE DE REPASSE (MEDIDO - OBs)"),
+    ]
+    resumo_exportacao = pd.DataFrame([
+        {"MUNICÍPIO": municipio_tc, "Nº DO INSTRUMENTO": str(tc_selecionado), "NOME": nome_tc, "OBJETO": objeto_tc}
+    ])
+    indicadores_exportacao = pd.DataFrame([
+        {"INDICADOR": rotulo, "CAMPO": campo, "VALOR": indicador.get(campo)}
+        for rotulo, campo in indicadores_exportaveis
+        if campo in indicador.index
+    ])
+    empenhos_exportacao = linhas_tipo(dados_tc, tc_selecionado, "EMPENHO")
+    obs_exportacao = linhas_tipo(dados_tc, tc_selecionado, "OB")
+    controle_exportacao = filtrar_tc(controle, tc_selecionado)
+    planilhas_exportacao = {
+        "Resumo": resumo_exportacao,
+        "Indicadores": indicadores_exportacao,
+        "Medições": medicoes_individuais_exportacao,
+        "Conciliação": conciliacao_medicoes_documentos,
+        "Documentos": documentos_individuais_exportacao,
+        "Empenhos": empenhos_exportacao,
+        "OBs": obs_exportacao,
+        "Controle": controle_exportacao,
+        "Dados operacionais": dados_tc,
+    }
+    excel_individual = gerar_excel_individual(planilhas_exportacao)
     csv = dados_tc.to_csv(index=False, sep=";", decimal=",", encoding="utf-8-sig").encode("utf-8-sig")
-    st.download_button(
-        "Baixar dados operacionais deste convênio (CSV)",
-        data=csv,
-        file_name=f"transferegov_{tc_selecionado}.csv",
-        mime="text/csv",
+
+    linhas_pdf = [
+        (f"ANÁLISE INDIVIDUAL — {municipio_tc} — TC {tc_selecionado}", 15),
+        (nome_tc, 11),
+        (objeto_tc, 9),
+        ("", 8),
+        ("RESUMO FINANCEIRO", 12),
+    ]
+    for rotulo, campo in indicadores_exportaveis:
+        if campo in indicador.index:
+            valor = indicador.get(campo)
+            valor_texto = moeda_apuracao(valor) if "SALDO" in campo or "ESTIMADO" in campo else moeda(valor)
+            linhas_pdf.append((f"{rotulo}: {valor_texto}", 8.5))
+    linhas_pdf.extend([( "", 8), ("EMPENHOS", 12)])
+    if empenhos_exportacao.empty:
+        linhas_pdf.append(("Nenhum empenho extraído para este instrumento.", 8.5))
+    else:
+        for _, linha in empenhos_exportacao.iterrows():
+            linhas_pdf.append((
+                f"Empenho {texto(linha.get('NÚMERO DO EMPENHO'))} | Data: {texto(linha.get('DATA DO EMPENHO'))} | "
+                f"Valor: {moeda(linha.get('VALOR DO EMPENHO'))}", 8.5
+            ))
+    linhas_pdf.extend([( "", 8), ("ORDENS BANCÁRIAS", 12)])
+    if obs_exportacao.empty:
+        linhas_pdf.append(("Nenhuma OB extraída para este instrumento.", 8.5))
+    else:
+        for _, linha in obs_exportacao.iterrows():
+            linhas_pdf.append((
+                f"OB {texto(linha.get('NÚMERO DA OB'))} | Data: {texto(linha.get('DATA DE EMISSÃO DA OB'))} | "
+                f"Valor: {moeda(linha.get('VALOR DA OB'))} | Situação: {texto(linha.get('SITUAÇÃO DA OB'))}", 8.5
+            ))
+    linhas_pdf.extend([( "", 8), ("CONCILIAÇÃO DE MEDIÇÕES E DOCUMENTOS", 12)])
+    if conciliacao_medicoes_documentos.empty:
+        linhas_pdf.append(("Não há dados suficientes de medição para cruzamento.", 8.5))
+    else:
+        for _, linha in conciliacao_medicoes_documentos.iterrows():
+            numero_med = texto(linha.get("NÚMERO DA MEDIÇÃO")) or "Sem número"
+            linhas_pdf.append((f"Medição {numero_med} | Período: {texto(linha.get('PERÍODO DA MEDIÇÃO'))}", 9.5))
+            linhas_pdf.append((
+                f"CTEF: {texto(linha.get('CTEF / CONTRATO'))} | Submeta: {texto(linha.get('SUBMETA / OBJETO'))}", 8.5
+            ))
+            linhas_pdf.append((
+                f"Devido após glosa: {moeda(linha.get('VALOR DEVIDO APÓS GLOSA (R$)'))} | "
+                f"Status: {texto(linha.get('STATUS DE PAGAMENTO DA MEDIÇÃO'))}", 8.5
+            ))
+            linhas_pdf.append((
+                f"Documentos candidatos: {texto(linha.get('DOCUMENTOS COM VALOR COMPATÍVEL')) or 'Nenhum'} | "
+                f"Resultado: {texto(linha.get('RESULTADO DO CRUZAMENTO'))}", 8.5
+            ))
+    linhas_pdf.extend([( "", 8), ("DOCUMENTOS DE LIQUIDAÇÃO", 12)])
+    if documentos_individuais_exportacao.empty:
+        linhas_pdf.append(("Nenhum documento de liquidação extraído para este instrumento.", 8.5))
+    else:
+        for _, linha in documentos_individuais_exportacao.iterrows():
+            numero_doc = texto(linha.get("NÚMERO DO DOCUMENTO")) or texto(linha.get("ID DOCUMENTO DE LIQUIDAÇÃO")) or "Sem identificação"
+            linhas_pdf.append((
+                f"Documento {numero_doc} | Data: {texto(linha.get('DATA DE EMISSÃO DO DOCUMENTO'))} | "
+                f"Tipo: {texto(linha.get('TIPO DO DOCUMENTO'))}", 8.5
+            ))
+            linhas_pdf.append((
+                f"Favorecido: {texto(linha.get('RAZÃO SOCIAL DO DOCUMENTO'))} | "
+                f"Valor considerado: {moeda(linha.get('VALOR CONSIDERADO NO TOTAL PAGO (R$)'))} | "
+                f"Status: {texto(linha.get('STATUS DO DOCUMENTO'))}", 8.5
+            ))
+    linhas_pdf.extend([
+        ("", 8),
+        ("NOTA METODOLÓGICA", 12),
+        ("A correspondência entre documentos e medições é sugerida por compatibilidade de valores e datas.", 8.5),
+        ("Os documentos extraídos não possuem vínculo direto com o número da medição, CTEF ou submeta.", 8.5),
+        ("Portanto, a correspondência candidata deve ser conferida com a nota fiscal, a medição e a OB.", 8.5),
+    ])
+    pdf_individual = gerar_pdf_individual(
+        f"Relatório TransfereGov — TC {tc_selecionado}", linhas_pdf
+    )
+
+    st.markdown("**Exportar dados desta análise individual**")
+    ex1, ex2, ex3 = st.columns(3)
+    ex1.download_button(
+        "Baixar CSV", data=csv,
+        file_name=f"transferegov_{tc_selecionado}.csv", mime="text/csv",
+        use_container_width=True,
+    )
+    ex2.download_button(
+        "Baixar Excel", data=excel_individual,
+        file_name=f"transferegov_{tc_selecionado}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
+    ex3.download_button(
+        "Baixar PDF", data=pdf_individual,
+        file_name=f"transferegov_{tc_selecionado}.pdf", mime="application/pdf",
+        use_container_width=True,
     )
