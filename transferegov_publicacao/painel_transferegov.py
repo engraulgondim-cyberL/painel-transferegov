@@ -1076,13 +1076,14 @@ def data_modificacao_excel(conteudo):
         wb.close()
         if modificacao is None:
             return "Não disponível no metadado do Excel"
-        # O openpyxl normalmente grava o metadado sem fuso (naive). Nesse
-        # caso, ele representa o horário local usado pelo robô ao salvar.
-        # Só convertemos quando o próprio metadado já contém um fuso explícito.
+        # O openpyxl grava automaticamente o metadado "modified" em UTC,
+        # mas remove a informação explícita de fuso (datetime naive).
+        # Portanto, quando não houver tzinfo, interpretar como UTC antes de
+        # converter para o horário de Recife. Interpretar como horário local
+        # acrescentaria indevidamente três horas.
         if modificacao.tzinfo is None:
-            local = modificacao.replace(tzinfo=FUSO_HORARIO_PAINEL)
-        else:
-            local = modificacao.astimezone(FUSO_HORARIO_PAINEL)
+            modificacao = modificacao.replace(tzinfo=timezone.utc)
+        local = modificacao.astimezone(FUSO_HORARIO_PAINEL)
         return local.strftime("%d/%m/%Y às %H:%M")
     except Exception:
         return "Não disponível no metadado do Excel"
@@ -1305,6 +1306,7 @@ with tab_geral:
     }
     quadro.rename(columns=mapa_nomes, inplace=True)
     colunas_valores = [
+        "Repasse pactuado", "Contrapartida financeira pactuada",
         "Valor empenhado", "Total desembolsado",
         "Total medido", "Total glosado",
         "Total pago apurado", "Pago estimado com repasse",
