@@ -7,6 +7,8 @@ Execute com: python -m streamlit run painel_transferegov.py
 """
 
 from pathlib import Path
+from datetime import timezone, timedelta
+from zoneinfo import ZoneInfo
 import io
 import unicodedata
 
@@ -22,13 +24,30 @@ PASTA_PROJETO = PASTA_APP.parent
 COLUNA_TC = "Nº DO INSTRUMENTO"
 COLUNA_TIPO = "TIPO DE REGISTRO"
 
+# Percentuais de contrapartida confirmados para o rateio estimado dos pagamentos.
+# Não inferir percentual pela divisão entre contrapartida e valor global:
+# a existência de contrapartida pactuada não comprova uma taxa fixa de pagamento.
+PERCENTUAIS_CONTRAPARTIDA_POR_TC = {
+    # Regra geral: 1,01% para os instrumentos com contrapartida financeira.
+    # Exceções confirmadas por instrumento:
+    "969543": 0.15,  # Recife — Casa da Mulher Brasileira
+    "974759": None,  # Fernando de Noronha — sem percentual fixo definido
+}
+try:
+    FUSO_HORARIO_PAINEL = ZoneInfo("America/Recife")
+except Exception:
+    # Fallback compatível com Windows sem a base IANA tzdata instalada.
+    FUSO_HORARIO_PAINEL = timezone(timedelta(hours=-3), name="America/Recife")
+
 CAMINHOS_PADRAO = [
-    PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
-    PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
+    # O robô atualiza primeiro o arquivo de teste; ele deve ter prioridade
+    # para que o painel online leia a extração mais recente durante a validação.
     PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos_teste.xlsx",
     PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos_teste.xlsx",
-    PASTA_APP / "consolidado_instrumentos.xlsx",
+    PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
+    PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
     PASTA_APP / "consolidado_instrumentos_teste.xlsx",
+    PASTA_APP / "consolidado_instrumentos.xlsx",
 ]
 
 CAMINHOS_MEDICOES_EXTERNAS = [
@@ -123,12 +142,76 @@ def numero(valor):
 
 
 def moeda(valor):
-    # Ausência de apuração é exibida como zero, conforme critério gerencial:
-    # valores efetivamente medidos continuam sendo preservados.
+    # Preserva ausência explícita de apuração em campos de rateio por fonte.
+    if isinstance(valor, str) and chave(valor) in {"nao apurado", "não apurado"}:
+        return "Não apurado"
+    # Nos demais indicadores financeiros, ausência de apuração segue o critério
+    # gerencial anterior de exibição como zero.
     n = numero(valor)
     if pd.isna(n):
         n = 0.0
     return f"R$ {n:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def moeda_apuracao(valor):
+    """Formata moeda preservando ausência de apuração como 'Não apurado'."""
+    n = numero(valor)
+    return "Não apurado" if pd.isna(n) else moeda(n)
+
+
+def percentual_preciso(valor):
+    """Formata percentual com duas casas; NaN indica percentual não definido."""
+    n = numero(valor)
+    if pd.isna(n):
+        return "Não definido"
+    return f"{n:.2f}%".replace(".", ",")
+
+
+def calcular_rateio_por_fonte(tc, contrapartida_financeira, total_repassado_obs, total_pago):
+    """Calcula rateio estimado somente quando o percentual foi confirmado."""
+    contra = numero(contrapartida_financeira)
+    repassado = numero(total_repassado_obs)
+    pago = numero(total_pago)
+
+    if pd.isna(contra):
+        percentual_taxa = float("nan")
+        status = "Contrapartida financeira não apurada"
+    elif contra <= 0.005:
+        # Sem contrapartida financeira, todo pagamento é atribuído ao repasse.
+        percentual_taxa = 0.0
+        status = "Sem contrapartida financeira"
+    elif str(tc) in PERCENTUAIS_CONTRAPARTIDA_POR_TC and PERCENTUAIS_CONTRAPARTIDA_POR_TC[str(tc)] is None:
+        percentual_taxa = float("nan")
+        status = "Percentual não definido — rateio não calculado"
+    else:
+        # 1,01% é a regra geral; percentuais específicos ficam no mapa acima.
+        percentual_taxa = float(PERCENTUAIS_CONTRAPARTIDA_POR_TC.get(str(tc), 1.01))
+        status = "Percentual confirmado para rateio estimado"
+
+    if pd.notna(percentual_taxa) and pd.notna(pago):
+        pagamento_contra = round(float(pago) * percentual_taxa / 100.0, 2)
+        pagamento_repasse = round(float(pago) - pagamento_contra, 2)
+    else:
+        pagamento_contra = float("nan")
+        pagamento_repasse = float("nan")
+
+    saldo_repasse = (
+        round(float(repassado) - pagamento_repasse, 2)
+        if pd.notna(repassado) and pd.notna(pagamento_repasse) else float("nan")
+    )
+    saldo_contra = (
+        round(float(contra) - pagamento_contra, 2)
+        if pd.notna(contra) and pd.notna(pagamento_contra) else float("nan")
+    )
+
+    return {
+        "PERCENTUAL CONTRAPARTIDA FINANCEIRA (%)": percentual_taxa,
+        "STATUS DO RATEIO POR FONTE": status,
+        "TOTAL PAGO ESTIMADO COM REPASSE": pagamento_repasse,
+        "TOTAL PAGO ESTIMADO COM CONTRAPARTIDA": pagamento_contra,
+        "SALDO ESTIMADO DE REPASSE": saldo_repasse,
+        "SALDO ESTIMADO DE CONTRAPARTIDA": saldo_contra,
+    }
 
 
 def percentual(valor):
@@ -457,14 +540,11 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
             total_pago_base_externo if eh_controle_externo else total_pago_documental
         )
 
-        # Saldo estimado do convênio: total efetivamente desembolsado pelas OBs
-        # menos os pagamentos considerados no painel.
-        # Não limitar a zero: eventual saldo negativo deve permanecer visível
-        # para evidenciar divergência entre desembolsos e pagamentos apurados.
-        saldo_conta_convenio = (
-            float(total_repassado_obs) - float(total_pago_considerado)
-            if pd.notna(total_repassado_obs) and pd.notna(total_pago_considerado)
-            else float("nan")
+        # Rateio por fonte somente com percentuais expressamente confirmados.
+        # O TC 974759 possui contrapartida, mas ainda não tem taxa fixa confirmada;
+        # nesse caso o painel preserva o total pago, mas não inventa a distribuição.
+        rateio_fontes = calcular_rateio_por_fonte(
+            tc, contrapartida_financeira, total_repassado_obs, total_pago_considerado
         )
 
         if eh_controle_externo:
@@ -509,6 +589,9 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
             ),
             "VALOR GLOBAL": numero(instrumento.get("VALOR GLOBAL")),
             "VALOR DE REPASSE": repasse_pactuado,
+            "VALOR DA CONTRAPARTIDA": numero(instrumento.get("VALOR DA CONTRAPARTIDA")),
+            "CONTRAPARTIDA FINANCEIRA PACTUADA": numero(instrumento.get("CONTRAPARTIDA FINANCEIRA")),
+            "CONTRAPARTIDA BENS E SERVIÇOS": numero(instrumento.get("CONTRAPARTIDA BENS E SERVIÇOS")),
             "TOTAL EMPENHADO": total_empenhado,
             "SALDO A EMPENHAR": saldo_empenhar,
             "TOTAL REPASSADO (SOMA DAS OBs)": total_repassado_obs,
@@ -526,7 +609,7 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
             "TOTAL PAGO (BASE DOCUMENTAL)": total_pago_documental,
             "TOTAL PAGO BASE EXTERNO": total_pago_base_externo,
             "TOTAL PAGO (CONSIDERADO)": total_pago_considerado,
-            "SALDO ESTIMADO DA CONTA DO CONVÊNIO": saldo_conta_convenio,
+            **rateio_fontes,
             "TOTAL REAJUSTES EXTERNO": total_reajuste_medid,
             "TOTAL REAJUSTES PAGOS EXTERNO": total_pago_reajuste_externo,
             "TOTAL REAJUSTES PENDENTES EXTERNO": reajuste_pendente_externo,
@@ -965,10 +1048,32 @@ def extrair_municipio(instrumento, cadastro_externo=None, tc=""):
 
     return "Município não identificado"
 
-def nome_arquivo_modificado(caminho):
-    if caminho and Path(caminho).exists():
-        return pd.Timestamp.fromtimestamp(Path(caminho).stat().st_mtime).strftime("%d/%m/%Y às %H:%M")
-    return "Arquivo carregado nesta sessão"
+def data_modificacao_excel(conteudo):
+    """Lê a data de modificação gravada dentro do XLSX (metadado UTC).
+
+    O mtime do sistema de arquivos não é confiável em hospedagem online: em
+    deploys via Git, ele pode refletir o checkout do servidor, não o salvamento
+    original do Excel pelo robô.
+    """
+    if not conteudo:
+        return "Não disponível"
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(io.BytesIO(conteudo), read_only=True, data_only=True)
+        modificacao = wb.properties.modified
+        wb.close()
+        if modificacao is None:
+            return "Não disponível no metadado do Excel"
+        # O openpyxl normalmente grava o metadado sem fuso (naive). Nesse
+        # caso, ele representa o horário local usado pelo robô ao salvar.
+        # Só convertemos quando o próprio metadado já contém um fuso explícito.
+        if modificacao.tzinfo is None:
+            local = modificacao.replace(tzinfo=FUSO_HORARIO_PAINEL)
+        else:
+            local = modificacao.astimezone(FUSO_HORARIO_PAINEL)
+        return local.strftime("%d/%m/%Y às %H:%M")
+    except Exception:
+        return "Não disponível no metadado do Excel"
 
 def obter_primeiro_registro(df, tc):
     linhas = filtrar_tc(df, tc)
@@ -1087,11 +1192,7 @@ elif bytes_medicoes_externas is None and (
 # =============================================================================
 # CABEÇALHO
 # =============================================================================
-if arquivo_upload is None and Path(nome_fonte).exists():
-    modificado = pd.Timestamp.fromtimestamp(Path(nome_fonte).stat().st_mtime)
-    referencia_arquivo = modificado.strftime("%d/%m/%Y às %H:%M")
-else:
-    referencia_arquivo = "Arquivo carregado nesta sessão"
+referencia_arquivo = data_modificacao_excel(bytes_excel)
 data_extracao = data_mais_recente(controle, "DATA DA EXTRAÇÃO")
 
 cab_esq, cab_dir = st.columns([3.3, 1.5], vertical_alignment="center")
@@ -1103,11 +1204,11 @@ with cab_esq:
         unsafe_allow_html=True,
     )
 with cab_dir:
-    linha_data = f"<strong>Última modificação do arquivo</strong><br>{referencia_arquivo}"
+    linha_data = f"<strong>Última modificação registrada no Excel (horário de Recife)</strong><br>{referencia_arquivo}"
     if data_extracao:
         linha_data += (
             f"<br><span style='color:#aab4c2;font-size:.82rem'>"
-            f"Última extração registrada: {data_extracao}</span>"
+            f"Última extração registrada pelo robô: {data_extracao}</span>"
         )
     st.markdown(
         f"""<div style="background:#202833;border:1px solid #64748b;
@@ -1151,12 +1252,19 @@ with tab_geral:
         COLUNA_TC,
         "NOME",
         "OBJETO",
+        "VALOR DE REPASSE",
+        "CONTRAPARTIDA FINANCEIRA PACTUADA",
         "TOTAL EMPENHADO",
         "TOTAL REPASSADO (SOMA DAS OBs)",
         "TOTAL MEDIDO",
         "TOTAL GLOSADO",
         "TOTAL PAGO (CONSIDERADO)",
-        "SALDO ESTIMADO DA CONTA DO CONVÊNIO",
+        "PERCENTUAL CONTRAPARTIDA FINANCEIRA (%)",
+        "TOTAL PAGO ESTIMADO COM REPASSE",
+        "TOTAL PAGO ESTIMADO COM CONTRAPARTIDA",
+        "SALDO ESTIMADO DE REPASSE",
+        "SALDO ESTIMADO DE CONTRAPARTIDA",
+        "STATUS DO RATEIO POR FONTE",
         "PENDENTE DE REPASSE (MEDIDO - OBs)",
         "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)",
     ]
@@ -1167,12 +1275,19 @@ with tab_geral:
         "Nº DO INSTRUMENTO": "Convênio / TC",
         "NOME": "Nome",
         "OBJETO": "Objeto",
+        "VALOR DE REPASSE": "Repasse pactuado",
+        "CONTRAPARTIDA FINANCEIRA PACTUADA": "Contrapartida financeira pactuada",
         "TOTAL EMPENHADO": "Valor empenhado",
         "TOTAL REPASSADO (SOMA DAS OBs)": "Total desembolsado",
         "TOTAL MEDIDO": "Total medido",
         "TOTAL GLOSADO": "Total glosado",
-        "TOTAL PAGO (CONSIDERADO)": "Total pago",
-        "SALDO ESTIMADO DA CONTA DO CONVÊNIO": "Saldo estimado da conta do convênio",
+        "TOTAL PAGO (CONSIDERADO)": "Total pago apurado",
+        "PERCENTUAL CONTRAPARTIDA FINANCEIRA (%)": "Percentual da contrapartida",
+        "TOTAL PAGO ESTIMADO COM REPASSE": "Pago estimado com repasse",
+        "TOTAL PAGO ESTIMADO COM CONTRAPARTIDA": "Pago estimado com contrapartida",
+        "SALDO ESTIMADO DE REPASSE": "Saldo estimado de repasse",
+        "SALDO ESTIMADO DE CONTRAPARTIDA": "Saldo estimado de contrapartida",
+        "STATUS DO RATEIO POR FONTE": "Situação do rateio",
         "PENDENTE DE REPASSE (MEDIDO - OBs)": "Saldo de medição sem cobertura de repasse",
         "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)": "Saldo de medição a pagar",
     }
@@ -1180,21 +1295,29 @@ with tab_geral:
     colunas_valores = [
         "Valor empenhado", "Total desembolsado",
         "Total medido", "Total glosado",
-        "Total pago",
-        "Saldo estimado da conta do convênio",
+        "Total pago apurado", "Pago estimado com repasse",
+        "Pago estimado com contrapartida", "Saldo estimado de repasse",
+        "Saldo estimado de contrapartida",
         "Saldo de medição sem cobertura de repasse",
         "Saldo de medição a pagar",
     ]
+    for coluna in [
+        "Pago estimado com repasse", "Pago estimado com contrapartida",
+        "Saldo estimado de repasse", "Saldo estimado de contrapartida",
+    ]:
+        if coluna in quadro.columns:
+            quadro[coluna] = quadro[coluna].apply(moeda_apuracao)
+    if "Percentual da contrapartida" in quadro.columns:
+        quadro["Percentual da contrapartida"] = quadro["Percentual da contrapartida"].apply(percentual_preciso)
     mostrar_tabela(quadro, colunas_valores, max(420, min(680, 36 * len(quadro) + 45)))
 
     st.caption(
-        "Critérios: total desembolsado = soma das OBs emitidas; total medido = último acumulado da medição-base, "
-        "sem reajustes. Para controle externo, o pago da visão principal considera somente a "
-        "situação da medição-base e o respectivo pagamento parcial. Os saldos de medição sem cobertura de repasse "
-        "e de medição a pagar são limitados a zero, sem exibir valores negativos. O saldo estimado da conta "
-        "do convênio corresponde ao total desembolsado pelas OBs menos o total pago apurado no painel; "
-        "é uma estimativa gerencial, não substitui a consulta ao extrato bancário. Os reajustes são exibidos "
-        "em aba própria e não alteram total medido, execução física ou saldos da medição-base."
+        "Critérios: os saldos de repasse e de contrapartida são apresentados separadamente. "
+        "O rateio dos pagamentos só é calculado quando há percentual de contrapartida confirmado "
+        "na configuração do painel; quando não há percentual definido, os valores por fonte ficam "
+        "como 'Não apurado', sem rateio presumido. O cálculo considera, como premissa gerencial, "
+        "o depósito integral da contrapartida no início do contrato. Os saldos são estimativas e "
+        "não substituem a conferência do extrato bancário. Os reajustes permanecem fora desses cálculos."
     )
 
     with st.expander("Conferências e qualidade da extração"):
@@ -1247,20 +1370,35 @@ with tab_individual:
         ("TOTAL REPASSADO (SOMA DAS OBs)", "Total desembolsado"),
         ("TOTAL MEDIDO", "Total medido"),
         ("TOTAL GLOSADO", "Total glosado"),
-        ("TOTAL PAGO (CONSIDERADO)", "Total pago"),
-        ("SALDO ESTIMADO DA CONTA DO CONVÊNIO", "Saldo estimado da conta do convênio"),
+        ("TOTAL PAGO (CONSIDERADO)", "Total pago apurado"),
+        ("TOTAL PAGO ESTIMADO COM REPASSE", "Pago estimado com repasse"),
+        ("TOTAL PAGO ESTIMADO COM CONTRAPARTIDA", "Pago estimado com contrapartida"),
+        ("SALDO ESTIMADO DE REPASSE", "Saldo estimado de repasse"),
+        ("SALDO ESTIMADO DE CONTRAPARTIDA", "Saldo estimado de contrapartida"),
         ("PENDENTE DE REPASSE (MEDIDO - OBs)", "Saldo de medição sem cobertura de repasse"),
         ("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)", "Saldo de medição a pagar"),
     ]
     for inicio in range(0, len(cards), 3):
         colunas_cards = st.columns(3)
         for coluna, (campo, rotulo) in zip(colunas_cards, cards[inicio:inicio + 3]):
-            coluna.metric(rotulo, moeda(indicador.get(campo)))
+            valor_card = (
+                moeda_apuracao(indicador.get(campo))
+                if campo in {
+                    "TOTAL PAGO ESTIMADO COM REPASSE",
+                    "TOTAL PAGO ESTIMADO COM CONTRAPARTIDA",
+                    "SALDO ESTIMADO DE REPASSE",
+                    "SALDO ESTIMADO DE CONTRAPARTIDA",
+                }
+                else moeda(indicador.get(campo))
+            )
+            coluna.metric(rotulo, valor_card)
 
     st.caption(
         f"Origem das medições: {texto(indicador.get('ORIGEM DAS MEDIÇÕES')) or 'Não identificada'}. "
         f"Apuração do pago principal: {texto(indicador.get('FORMA DE APURAÇÃO DO PAGO'))}. "
-        "Os reajustes não estão incluídos nos indicadores principais; são apurados em aba própria."
+        "Os reajustes não estão incluídos nos indicadores principais; são apurados em aba própria. "
+        f"Rateio por fonte: {texto(indicador.get('STATUS DO RATEIO POR FONTE')) or 'Não informado'}. "
+        f"Percentual de contrapartida aplicado: {percentual_preciso(indicador.get('PERCENTUAL CONTRAPARTIDA FINANCEIRA (%)'))}."
     )
     if chave(ficha.get("STATUS MEDIÇÕES", "")) == "controle externo":
         if indicador.get("PAGAMENTO BASE INCOMPLETO"):
@@ -1301,11 +1439,13 @@ with tab_individual:
             ("PAC (NÃO/SIM)", "PAC"),
             ("VALOR GLOBAL", "Valor global"),
             ("VALOR DE REPASSE", "Valor de repasse pactuado"),
-            ("VALOR DA CONTRAPARTIDA", "Contrapartida"),
+            ("VALOR DA CONTRAPARTIDA", "Contrapartida total pactuada"),
+            ("CONTRAPARTIDA FINANCEIRA", "Contrapartida financeira pactuada"),
+            ("CONTRAPARTIDA BENS E SERVIÇOS", "Contrapartida em bens e serviços"),
             ("VALOR TOTAL DO ACOMPANHAMENTO", "Valor total da obra"),
         ]
         linhas_ficha = [
-            {"Campo": rotulo, "Informação": moeda(ficha.get(campo)) if "VALOR" in campo else texto(ficha.get(campo)) or "Não informado"}
+            {"Campo": rotulo, "Informação": moeda(ficha.get(campo)) if ("VALOR" in campo or "CONTRAPARTIDA" in campo) else texto(ficha.get(campo)) or "Não informado"}
             for campo, rotulo in campos_ficha if campo in ficha.index
         ]
         if linhas_ficha:
@@ -1363,6 +1503,32 @@ with tab_individual:
         st.markdown("**Conferência do repasse**")
         st.dataframe(resumo, use_container_width=True, hide_index=True)
 
+        st.markdown("**Estimativa por fonte de recurso**")
+        resumo_fontes = pd.DataFrame([
+            {
+                "Fonte": "Repasse federal",
+                "Valor pactuado": moeda(indicador.get("VALOR DE REPASSE")),
+                "Valor desembolsado": moeda(indicador.get("TOTAL REPASSADO (SOMA DAS OBs)")),
+                "Percentual usado no rateio": "100% menos a contrapartida",
+                "Pagamento estimado atribuído": moeda_apuracao(indicador.get("TOTAL PAGO ESTIMADO COM REPASSE")),
+                "Saldo estimado": moeda_apuracao(indicador.get("SALDO ESTIMADO DE REPASSE")),
+            },
+            {
+                "Fonte": "Contrapartida financeira",
+                "Valor pactuado": moeda(indicador.get("CONTRAPARTIDA FINANCEIRA PACTUADA")),
+                "Valor desembolsado": "Depósito integral presumido",
+                "Percentual usado no rateio": percentual_preciso(indicador.get("PERCENTUAL CONTRAPARTIDA FINANCEIRA (%)")),
+                "Pagamento estimado atribuído": moeda_apuracao(indicador.get("TOTAL PAGO ESTIMADO COM CONTRAPARTIDA")),
+                "Saldo estimado": moeda_apuracao(indicador.get("SALDO ESTIMADO DE CONTRAPARTIDA")),
+            },
+        ])
+        st.dataframe(resumo_fontes, use_container_width=True, hide_index=True)
+        st.caption(
+            "O rateio é estimativo e depende de percentual confirmado. Para instrumentos sem percentual definido, "
+            "os pagamentos e saldos por fonte permanecem não apurados; não é feita divisão automática pela "
+            "proporção entre valor do repasse e contrapartida pactuada."
+        )
+
     with tab_obras:
         medicoes = linhas_tipo(dados_tc, tc_selecionado, "MEDIÇÃO")
         submetas = linhas_tipo(dados_tc, tc_selecionado, "SUBMETA")
@@ -1375,7 +1541,10 @@ with tab_individual:
                 {"Indicador": "Valor devido após glosas", "Valor": moeda(indicador.get("VALOR DEVIDO APÓS GLOSAS"))},
                 {"Indicador": "Execução física — sem reajustes", "Valor": percentual(indicador.get("EXECUÇÃO FÍSICA (%)"))},
                 {"Indicador": "Total pago das medições-base", "Valor": moeda(indicador.get("TOTAL PAGO BASE EXTERNO"))},
-                {"Indicador": "Saldo estimado da conta do convênio", "Valor": moeda(indicador.get("SALDO ESTIMADO DA CONTA DO CONVÊNIO"))},
+                {"Indicador": "Pago estimado com repasse", "Valor": moeda_apuracao(indicador.get("TOTAL PAGO ESTIMADO COM REPASSE"))},
+                {"Indicador": "Pago estimado com contrapartida", "Valor": moeda_apuracao(indicador.get("TOTAL PAGO ESTIMADO COM CONTRAPARTIDA"))},
+                {"Indicador": "Saldo estimado de repasse", "Valor": moeda_apuracao(indicador.get("SALDO ESTIMADO DE REPASSE"))},
+                {"Indicador": "Saldo estimado de contrapartida", "Valor": moeda_apuracao(indicador.get("SALDO ESTIMADO DE CONTRAPARTIDA"))},
                 {"Indicador": "Saldo de medição sem cobertura de repasse", "Valor": moeda(indicador.get("PENDENTE DE REPASSE (MEDIDO - OBs)"))},
                 {"Indicador": "Saldo de medição a pagar", "Valor": moeda(indicador.get("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"))},
             ])
@@ -1386,6 +1555,10 @@ with tab_individual:
                 {"Indicador": "Execução física", "Valor": percentual(indicador.get("EXECUÇÃO FÍSICA (%)"))},
                 {"Indicador": "Saldo de medição sem cobertura de repasse", "Valor": moeda(indicador.get("PENDENTE DE REPASSE (MEDIDO - OBs)"))},
                 {"Indicador": "Pago / liquidado — documentos", "Valor": moeda(indicador.get("TOTAL PAGO (CONSIDERADO)"))},
+                {"Indicador": "Pago estimado com repasse", "Valor": moeda_apuracao(indicador.get("TOTAL PAGO ESTIMADO COM REPASSE"))},
+                {"Indicador": "Pago estimado com contrapartida", "Valor": moeda_apuracao(indicador.get("TOTAL PAGO ESTIMADO COM CONTRAPARTIDA"))},
+                {"Indicador": "Saldo estimado de repasse", "Valor": moeda_apuracao(indicador.get("SALDO ESTIMADO DE REPASSE"))},
+                {"Indicador": "Saldo estimado de contrapartida", "Valor": moeda_apuracao(indicador.get("SALDO ESTIMADO DE CONTRAPARTIDA"))},
                 {"Indicador": "Saldo de medição a pagar", "Valor": moeda(indicador.get("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"))},
             ])
         st.dataframe(quadro_obra, use_container_width=True, hide_index=True)
