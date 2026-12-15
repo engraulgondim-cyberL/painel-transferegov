@@ -43,6 +43,11 @@ PERCENTUAIS_CONTRAPARTIDA_PARA_COBERTURA_POR_TC = {
     "974759": None,  # Fernando de Noronha — percentual não definido
 }
 PERCENTUAL_CONTRAPARTIDA_PADRAO_PARA_COBERTURA = 1.0
+
+# Valor mínimo para exibir uma obra na ferramenta de gestão de pagamentos.
+# Oportunidades abaixo de R$ 1.000,00 são consideradas irrelevantes para
+# acompanhamento gerencial e não entram na lista.
+LIMITE_MINIMO_OPORTUNIDADE_PAGAMENTO = 1000.00
 try:
     FUSO_HORARIO_PAINEL = ZoneInfo("America/Recife")
 except Exception:
@@ -931,8 +936,22 @@ def construir_oportunidades_pagamento(indicadores):
         saldo_repasse = numero(linha.get("SALDO ESTIMADO DE REPASSE"))
         contrapartida = numero(linha.get("CONTRAPARTIDA FINANCEIRA PACTUADA"))
 
-        # Só classifica quando há dados suficientes e valor pendente positivo.
-        if pd.isna(pendente) or pd.isna(saldo_repasse) or pendente <= 0 or saldo_repasse <= 0:
+        # Arredonda para centavos e ignora oportunidades inferiores ao limite
+        # mínimo gerencial de R$ 1.000,00, tanto para a medição pendente quanto
+        # para o saldo estimado de repasse disponível.
+        if not pd.isna(pendente):
+            pendente = round(float(pendente), 2)
+        if not pd.isna(saldo_repasse):
+            saldo_repasse = round(float(saldo_repasse), 2)
+
+        # Só classifica oportunidades materialmente relevantes, com pelo menos
+        # R$ 1.000,00 de medição pendente e R$ 1.000,00 de saldo estimado de repasse.
+        if (
+            pd.isna(pendente)
+            or pd.isna(saldo_repasse)
+            or pendente < LIMITE_MINIMO_OPORTUNIDADE_PAGAMENTO
+            or saldo_repasse < LIMITE_MINIMO_OPORTUNIDADE_PAGAMENTO
+        ):
             continue
 
         percentual_contra = percentual_contrapartida_para_cobertura(tc, contrapartida)
@@ -2095,47 +2114,6 @@ tab_geral, tab_individual = st.tabs([
 ])
 
 with tab_geral:
-    st.subheader("Gestão de disponibilidade para pagamento")
-    st.caption(
-        "Identifica obras com medições pendentes e saldo estimado de repasse disponível. "
-        "Verde: o saldo cobre integralmente a parcela de repasse das pendências. "
-        "Amarelo: o saldo permite pagamento parcial."
-    )
-
-    oportunidades_pagamento = construir_oportunidades_pagamento(indicadores)
-    if oportunidades_pagamento.empty:
-        st.info(
-            "Não há, nos dados apurados, obras com medição pendente e saldo positivo "
-            "de repasse que possam ser classificadas para pagamento."
-        )
-    else:
-        quantidade_integral = int(oportunidades_pagamento["SITUAÇÃO"].eq("INTEGRAL").sum())
-        quantidade_parcial = int(oportunidades_pagamento["SITUAÇÃO"].eq("PARCIAL").sum())
-        total_saldo_disponivel = float(oportunidades_pagamento["SALDO DE REPASSE DISPONÍVEL"].sum())
-        total_capacidade = float(oportunidades_pagamento["CAPACIDADE ESTIMADA DE PAGAMENTO"].sum())
-
-        metrica1, metrica2, metrica3, metrica4 = st.columns(4)
-        metrica1.metric("Obras com cobertura integral", quantidade_integral)
-        metrica2.metric("Obras com cobertura parcial", quantidade_parcial)
-        metrica3.metric("Saldo de repasse disponível", moeda(total_saldo_disponivel))
-        metrica4.metric("Capacidade estimada de pagamento", moeda(total_capacidade))
-
-        st.dataframe(
-            estilizar_oportunidades_pagamento(oportunidades_pagamento),
-            use_container_width=True,
-            hide_index=True,
-            height=min(620, 120 + 42 * len(oportunidades_pagamento)),
-            key="quadro_oportunidades_pagamento",
-        )
-        st.caption(
-            "A capacidade estimada converte o saldo de repasse disponível em valor total de medição, "
-            "considerando 100% de repasse quando não há contrapartida financeira, 99% para contrapartida "
-            "de 1% e 99,85% para contrapartida de 0,15%. A classificação não confirma a disponibilidade "
-            "da contrapartida nem substitui a conferência do saldo bancário e dos documentos da medição. "
-            "Os saldos pertencem a cada TC e não podem ser transferidos entre convênios."
-        )
-
-    st.divider()
     st.subheader("Resumo financeiro — um convênio por linha")
     st.caption(
         "Cada linha representa um instrumento. Os valores não são somados entre convênios. "
@@ -2270,6 +2248,46 @@ with tab_geral:
         "Os detalhes de rateio por fonte permanecem disponíveis na análise individual. "
         "Os saldos são estimativas gerenciais e não substituem a conferência do extrato bancário."
     )
+
+    with st.expander("Gestão de disponibilidade para pagamento", expanded=False):
+        st.caption(
+            "Identifica obras com medições pendentes e saldo estimado de repasse disponível. "
+            "Verde: o saldo cobre integralmente a parcela de repasse das pendências. "
+            "Amarelo: o saldo permite pagamento parcial."
+        )
+
+        oportunidades_pagamento = construir_oportunidades_pagamento(indicadores)
+        if oportunidades_pagamento.empty:
+            st.info(
+                "Não há, nos dados apurados, obras com medição pendente e saldo positivo "
+                "de repasse que possam ser classificadas para pagamento."
+            )
+        else:
+            quantidade_integral = int(oportunidades_pagamento["SITUAÇÃO"].eq("INTEGRAL").sum())
+            quantidade_parcial = int(oportunidades_pagamento["SITUAÇÃO"].eq("PARCIAL").sum())
+            total_saldo_disponivel = float(oportunidades_pagamento["SALDO DE REPASSE DISPONÍVEL"].sum())
+            total_capacidade = float(oportunidades_pagamento["CAPACIDADE ESTIMADA DE PAGAMENTO"].sum())
+
+            metrica1, metrica2, metrica3, metrica4 = st.columns(4)
+            metrica1.metric("Obras com cobertura integral", quantidade_integral)
+            metrica2.metric("Obras com cobertura parcial", quantidade_parcial)
+            metrica3.metric("Saldo de repasse disponível", moeda(total_saldo_disponivel))
+            metrica4.metric("Capacidade estimada de pagamento", moeda(total_capacidade))
+
+            st.dataframe(
+                estilizar_oportunidades_pagamento(oportunidades_pagamento),
+                use_container_width=True,
+                hide_index=True,
+                height=min(620, 120 + 42 * len(oportunidades_pagamento)),
+                key="quadro_oportunidades_pagamento",
+            )
+            st.caption(
+                "A capacidade estimada converte o saldo de repasse disponível em valor total de medição, "
+                "considerando 100% de repasse quando não há contrapartida financeira, 99% para contrapartida "
+                "de 1% e 99,85% para contrapartida de 0,15%. A classificação não confirma a disponibilidade "
+                "da contrapartida nem substitui a conferência do saldo bancário e dos documentos da medição. "
+                "Os saldos pertencem a cada TC e não podem ser transferidos entre convênios."
+            )
 
     with st.expander("Conferências e qualidade da extração"):
         colunas_status = [
