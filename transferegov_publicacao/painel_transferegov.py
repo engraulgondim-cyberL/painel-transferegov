@@ -1307,6 +1307,354 @@ def gerar_excel_quadro_geral(planilhas_por_aba, colunas_monetarias_por_aba=None)
     return buffer.getvalue()
 
 
+
+def _valor_exportacao_quadro(valor, coluna, colunas_monetarias=None, colunas_percentuais=None):
+    """Converte valores para exibição nos PDFs sem alterar os dados do Excel."""
+    colunas_monetarias = set(colunas_monetarias or [])
+    colunas_percentuais = set(colunas_percentuais or [])
+    if coluna in colunas_monetarias:
+        return moeda_apuracao(valor)
+    if coluna in colunas_percentuais or "(%)" in str(coluna):
+        n = numero(valor)
+        return "Não apurado" if pd.isna(n) else f"{n:.2f}%".replace(".", ",")
+    if valor is None:
+        return ""
+    try:
+        if pd.isna(valor):
+            return "Não apurado"
+    except (TypeError, ValueError):
+        pass
+    if isinstance(valor, float) and valor.is_integer():
+        return str(int(valor))
+    return texto(valor)
+
+
+def gerar_excel_quadro_formatado(
+    quadro, titulo, nome_aba, filtros_texto="", colunas_monetarias=None,
+    colunas_percentuais=None, aplicar_cores_situacao=False,
+):
+    """Gera Excel individual por quadro, com filtros, estilos e impressão paisagem."""
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    colunas_monetarias = set(colunas_monetarias or [])
+    colunas_percentuais = set(colunas_percentuais or [])
+    df = quadro.copy() if quadro is not None else pd.DataFrame()
+    if df.empty and len(df.columns) == 0:
+        df = pd.DataFrame({"Informação": ["Nenhum registro para os filtros aplicados."]})
+
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name=str(nome_aba)[:31], index=False, startrow=2)
+        ws = writer.book[str(nome_aba)[:31]]
+        max_col = max(1, len(df.columns))
+        ultima_coluna = get_column_letter(max_col)
+
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max_col)
+        ws.cell(1, 1, titulo)
+        ws.cell(1, 1).font = Font(name="Aptos Display", size=16, bold=True, color="FFFFFF")
+        ws.cell(1, 1).fill = PatternFill("solid", fgColor="243447")
+        ws.cell(1, 1).alignment = Alignment(vertical="center", horizontal="left")
+        ws.row_dimensions[1].height = 28
+
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=max_col)
+        ws.cell(2, 1, f"Filtros aplicados: {filtros_texto or 'Nenhum — todos os registros'}")
+        ws.cell(2, 1).font = Font(name="Aptos", size=9, italic=True, color="475569")
+        ws.cell(2, 1).fill = PatternFill("solid", fgColor="EAF0F6")
+        ws.cell(2, 1).alignment = Alignment(vertical="center", wrap_text=True)
+        ws.row_dimensions[2].height = 22
+
+        header_row = 3
+        ws.freeze_panes = "A4"
+        ws.sheet_view.showGridLines = False
+        ws.auto_filter.ref = f"A{header_row}:{ultima_coluna}{max(header_row, ws.max_row)}"
+        ws.row_dimensions[header_row].height = 42
+        ws.print_title_rows = f"1:{header_row}"
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.paperSize = ws.PAPERSIZE_A3
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.page_margins.left = 0.25
+        ws.page_margins.right = 0.25
+        ws.page_margins.top = 0.45
+        ws.page_margins.bottom = 0.45
+        ws.sheet_properties.outlinePr.summaryBelow = True
+
+        cor_cabecalho = PatternFill("solid", fgColor="243447")
+        borda_fina = Side(style="hair", color="CBD5E1")
+        for cell in ws[header_row]:
+            cell.font = Font(name="Aptos", size=11, bold=True, color="FFFFFF")
+            cell.fill = cor_cabecalho
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = Border(bottom=Side(style="medium", color="38BDF8"))
+
+        col_status = None
+        if aplicar_cores_situacao and "SITUAÇÃO" in df.columns:
+            col_status = list(df.columns).index("SITUAÇÃO") + 1
+
+        for row_idx in range(header_row + 1, ws.max_row + 1):
+            status = str(ws.cell(row_idx, col_status).value or "").upper() if col_status else ""
+            if status == "INTEGRAL":
+                fill = PatternFill("solid", fgColor="DCFCE7")
+                font_color = "14532D"
+            elif status == "PARCIAL":
+                fill = PatternFill("solid", fgColor="FEF3C7")
+                font_color = "78350F"
+            else:
+                fill = PatternFill("solid", fgColor="FFFFFF" if row_idx % 2 else "F1F5F9")
+                font_color = "1F2937"
+            ws.row_dimensions[row_idx].height = 30
+            for col_idx, cell in enumerate(ws[row_idx], start=1):
+                nome_coluna = str(ws.cell(header_row, col_idx).value or "")
+                cell.fill = fill
+                cell.font = Font(name="Aptos", size=10.5, color=font_color)
+                cell.alignment = Alignment(
+                    horizontal="right" if nome_coluna in colunas_monetarias or nome_coluna in colunas_percentuais else "left",
+                    vertical="center", wrap_text=True,
+                )
+                cell.border = Border(bottom=borda_fina)
+                if nome_coluna in colunas_monetarias and isinstance(cell.value, (int, float)):
+                    cell.number_format = 'R$ #,##0.00'
+                elif (nome_coluna in colunas_percentuais or "(%)" in nome_coluna) and isinstance(cell.value, (int, float)):
+                    cell.number_format = '0.00"%"'
+
+        # Larguras controladas para manter os textos legíveis sem criar colunas
+        # desproporcionalmente extensas. A impressão ajusta a largura à paisagem.
+        for col_idx, coluna in enumerate(df.columns, start=1):
+            letra = get_column_letter(col_idx)
+            nome = str(coluna)
+            if nome.upper() in {"NOME", "SUBMETA / OBJETO", "DOCUMENTOS COM VALOR COMPATÍVEL"}:
+                largura = 34
+            elif "MUNICÍPIO" in nome.upper():
+                largura = 19
+            elif "TC" in nome.upper() or "INSTRUMENTO" in nome.upper():
+                largura = 14
+            elif nome in colunas_monetarias:
+                largura = 19
+            elif nome in colunas_percentuais or "(%)" in nome:
+                largura = 15
+            else:
+                largura = min(max(len(nome) + 3, 16), 28)
+            ws.column_dimensions[letra].width = largura
+
+        ws.print_area = f"A1:{ultima_coluna}{max(ws.max_row, header_row)}"
+        ws.sheet_view.zoomScale = 85
+
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
+def gerar_pdf_quadro_formatado(
+    quadro, titulo, filtros_texto="", colunas_monetarias=None,
+    colunas_percentuais=None, tipo_quadro="resumo",
+):
+    """Gera PDF tabular A3 paisagem, com cabeçalho, cores e dados formatados."""
+    df = quadro.copy() if quadro is not None else pd.DataFrame()
+    colunas_monetarias = set(colunas_monetarias or [])
+    colunas_percentuais = set(colunas_percentuais or [])
+
+    largura_pagina, altura_pagina = 1190.55, 841.89  # A3 paisagem em pontos
+    margem = 24
+    largura_util = largura_pagina - 2 * margem
+    # Fonte maior que a versão anterior: 7,5 pt nos quadros mais estreitos
+    # e 7,2 pt no resumo financeiro, que possui mais colunas.
+    tamanho_fonte = 7.2 if len(df.columns) >= 14 else 7.5
+    entrelinha = tamanho_fonte + 2.0
+    padding_x = 4
+    padding_y = 4
+
+    pesos = []
+    for coluna in df.columns:
+        nome = str(coluna).upper()
+        if nome in {"NOME", "SUBMETA / OBJETO", "DOCUMENTOS COM VALOR COMPATÍVEL"}:
+            pesos.append(2.6 if len(df.columns) < 14 else 2.1)
+        elif "MUNICÍPIO" in nome:
+            pesos.append(1.35)
+        elif "TC" in nome or "INSTRUMENTO" in nome:
+            pesos.append(0.9)
+        elif coluna in colunas_monetarias:
+            pesos.append(1.25)
+        else:
+            pesos.append(1.15)
+    if not pesos:
+        pesos = [1.0]
+    soma_pesos = sum(pesos)
+    larguras = [largura_util * peso / soma_pesos for peso in pesos]
+
+    def escapar_pdf(valor):
+        bruto = str(valor).encode("cp1252", errors="replace")
+        saida = bytearray(b"(")
+        for byte in bruto:
+            if byte in (40, 41, 92):
+                saida.extend(b"\\" + bytes([byte]))
+            elif byte < 32 or byte > 126:
+                saida.extend(f"\\{byte:03o}".encode("ascii"))
+            else:
+                saida.append(byte)
+        saida.extend(b")")
+        return bytes(saida)
+
+    def quebrar(valor, largura, fonte=tamanho_fonte, max_linhas=3):
+        # Aproximação conservadora para Helvetica; evita cortar nomes e cabeçalhos.
+        max_chars = max(7, int((largura - 2 * padding_x) / (fonte * 0.52)))
+        partes = textwrap.wrap(
+            str(valor), width=max_chars, break_long_words=True,
+            break_on_hyphens=False,
+        ) or [""]
+        if len(partes) > max_linhas:
+            partes = partes[:max_linhas]
+            ultima = partes[-1]
+            partes[-1] = (ultima[:max(1, max_chars - 1)] + "…") if len(ultima) >= max_chars else ultima + "…"
+        return partes
+
+    def texto_pdf(comandos, valor, x, y, fonte=tamanho_fonte, negrito=False, cor=(0.12, 0.16, 0.21)):
+        r, g, b = cor
+        font_name = b"F2" if negrito else b"F1"
+        comandos.append(
+            f"{r:.3f} {g:.3f} {b:.3f} rg BT /{font_name.decode()} {fonte:.2f} Tf 1 0 0 1 {x:.2f} {y:.2f} Tm ".encode("ascii")
+            + escapar_pdf(valor) + b" Tj ET"
+        )
+
+    def retangulo(comandos, x, y, w, h, cor, contorno=None):
+        r, g, b = cor
+        comandos.append(f"{r:.3f} {g:.3f} {b:.3f} rg {x:.2f} {y:.2f} {w:.2f} {h:.2f} re f".encode("ascii"))
+        if contorno:
+            cr, cg, cb = contorno
+            comandos.append(f"{cr:.3f} {cg:.3f} {cb:.3f} RG 0.45 w {x:.2f} {y:.2f} {w:.2f} {h:.2f} re S".encode("ascii"))
+
+    def formatar_linha(linha):
+        saida = []
+        for coluna in df.columns:
+            saida.append(_valor_exportacao_quadro(linha[coluna], coluna, colunas_monetarias, colunas_percentuais))
+        return saida
+
+    def desenhar_cabecalho(comandos, topo):
+        altura_cab = 34 if len(df.columns) <= 12 else 40
+        x = margem
+        y = topo - altura_cab
+        for indice, coluna in enumerate(df.columns):
+            w = larguras[indice]
+            retangulo(comandos, x, y, w, altura_cab, (0.141, 0.204, 0.278), (0.78, 0.83, 0.88))
+            partes = quebrar(coluna, w, fonte=7.0, max_linhas=3)
+            altura_texto = len(partes) * 7.8
+            y_texto = y + (altura_cab + altura_texto) / 2 - 6.0
+            for parte in partes:
+                texto_pdf(comandos, parte, x + padding_x, y_texto, fonte=7.0, negrito=True, cor=(1, 1, 1))
+                y_texto -= 7.8
+            x += w
+        return y, altura_cab
+
+    dados = [formatar_linha(linha) for _, linha in df.iterrows()]
+    if df.empty:
+        dados = [["Nenhum registro para os filtros aplicados."] + [""] * max(0, len(df.columns) - 1)] if len(df.columns) else [["Nenhum registro para os filtros aplicados."]]
+        if not df.columns.size:
+            df = pd.DataFrame(columns=["Informação"])
+            larguras = [largura_util]
+
+    paginas_comandos = []
+    comandos = []
+    topo = altura_pagina - 84
+    altura_legend = 0
+
+    def iniciar_pagina(numero_pagina):
+        nonlocal comandos, topo
+        comandos = []
+        comandos.append(b"0.85 w 0.89 0.92 0.95 RG 24 811 m 1166 811 l S")
+        texto_pdf(comandos, titulo, margem, 785, fonte=15, negrito=True, cor=(0.09, 0.16, 0.25))
+        texto_pdf(
+            comandos,
+            f"Filtros: {filtros_texto or 'Nenhum — todos os registros'} | Registros: {len(df)}",
+            margem, 766, fonte=8.2, cor=(0.30, 0.36, 0.43),
+        )
+        topo = 748
+        if tipo_quadro == "gestao":
+            retangulo(comandos, margem, topo - 18, 18, 12, (0.86, 0.97, 0.89), (0.48, 0.72, 0.55))
+            texto_pdf(comandos, "COBRE INTEGRALMENTE", margem + 23, topo - 14, fonte=7.0, negrito=True, cor=(0.08, 0.32, 0.18))
+            x2 = margem + 205
+            retangulo(comandos, x2, topo - 18, 18, 12, (1.0, 0.96, 0.80), (0.85, 0.72, 0.27))
+            texto_pdf(comandos, "COBRE PARCIALMENTE", x2 + 23, topo - 14, fonte=7.0, negrito=True, cor=(0.45, 0.29, 0.03))
+            topo -= 28
+        desenhar_cabecalho(comandos, topo)
+        topo -= 34 if len(df.columns) <= 12 else 40
+
+    iniciar_pagina(1)
+    for indice_linha, valores in enumerate(dados):
+        linhas_celulas = []
+        max_linhas = 1
+        for idx, valor in enumerate(valores):
+            col = df.columns[idx] if idx < len(df.columns) else ""
+            max_l = 3 if col in {"NOME", "SUBMETA / OBJETO", "DOCUMENTOS COM VALOR COMPATÍVEL"} else 2
+            partes = quebrar(valor, larguras[idx], fonte=tamanho_fonte, max_linhas=max_l)
+            linhas_celulas.append(partes)
+            max_linhas = max(max_linhas, len(partes))
+        altura_linha = max(22, max_linhas * entrelinha + 2 * padding_y)
+        if topo - altura_linha < 42:
+            paginas_comandos.append(comandos)
+            iniciar_pagina(len(paginas_comandos) + 1)
+        status = str(valores[0]).upper() if valores else ""
+        if tipo_quadro == "gestao" and status == "INTEGRAL":
+            cor_fundo = (0.86, 0.97, 0.89)
+            cor_texto = (0.08, 0.32, 0.18)
+        elif tipo_quadro == "gestao" and status == "PARCIAL":
+            cor_fundo = (1.0, 0.96, 0.80)
+            cor_texto = (0.45, 0.29, 0.03)
+        else:
+            cor_fundo = (1.0, 1.0, 1.0) if indice_linha % 2 == 0 else (0.95, 0.97, 0.98)
+            cor_texto = (0.12, 0.16, 0.21)
+        x = margem
+        y = topo - altura_linha
+        for idx, partes in enumerate(linhas_celulas):
+            w = larguras[idx]
+            retangulo(comandos, x, y, w, altura_linha, cor_fundo, (0.78, 0.82, 0.86))
+            y_texto = topo - padding_y - tamanho_fonte
+            for parte in partes:
+                texto_pdf(comandos, parte, x + padding_x, y_texto, fonte=tamanho_fonte, cor=cor_texto)
+                y_texto -= entrelinha
+            x += w
+        topo -= altura_linha
+
+    paginas_comandos.append(comandos)
+    objetos = []
+    def add_obj(conteudo):
+        objetos.append(conteudo)
+        return len(objetos)
+    id_catalogo = add_obj(b"<< /Type /Catalog /Pages 2 0 R >>")
+    id_paginas = add_obj(b"")
+    id_fonte = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    id_fonte_bold = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+    ids_paginas = []
+    total_paginas = len(paginas_comandos)
+    for numero_pagina, comandos_pagina in enumerate(paginas_comandos, start=1):
+        comandos_pagina = list(comandos_pagina)
+        texto_pdf(comandos_pagina, f"Página {numero_pagina}/{total_paginas}", largura_pagina - 82, 20, fonte=7.5, cor=(0.38, 0.43, 0.50))
+        stream = b"\n".join(comandos_pagina)
+        id_stream = add_obj(b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream")
+        id_pagina = add_obj(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {largura_pagina:.2f} {altura_pagina:.2f}] "
+            f"/Resources << /Font << /F1 {id_fonte} 0 R /F2 {id_fonte_bold} 0 R >> >> /Contents {id_stream} 0 R >>".encode("ascii")
+        )
+        ids_paginas.append(id_pagina)
+    kids = " ".join(f"{i} 0 R" for i in ids_paginas)
+    objetos[id_paginas - 1] = f"<< /Type /Pages /Kids [{kids}] /Count {total_paginas} >>".encode("ascii")
+    pdf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for numero_objeto, objeto in enumerate(objetos, start=1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{numero_objeto} 0 obj\n".encode("ascii"))
+        pdf.extend(objeto)
+        pdf.extend(b"\nendobj\n")
+    inicio_xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(objetos) + 1}\n".encode("ascii"))
+    pdf.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    pdf.extend(
+        f"trailer\n<< /Size {len(objetos) + 1} /Root {id_catalogo} 0 R >>\nstartxref\n{inicio_xref}\n%%EOF".encode("ascii")
+    )
+    return bytes(pdf)
+
+
 def montar_linhas_pdf_quadro_geral(resumo_financeiro, gestao_pagamento, qualidade_extracao, filtros_texto):
     """Organiza todos os quadros do painel geral em relatório PDF paisagem."""
     linhas = [
@@ -2683,6 +3031,15 @@ with tab_geral:
             )
         ]
 
+    filtros_ativos = []
+    if municipios_selecionados:
+        filtros_ativos.append("Municípios: " + ", ".join(municipios_selecionados))
+    if busca_tc.strip():
+        filtros_ativos.append(f"TC contém: {busca_tc.strip()}")
+    if busca_nome.strip():
+        filtros_ativos.append(f"Nome contém: {busca_nome.strip()}")
+    filtros_texto = " | ".join(filtros_ativos)
+
     st.caption(
         f"Exibindo {len(quadro_filtrado)} de {len(quadro)} instrumentos. "
         "Para classificar, clique no cabeçalho da coluna e escolha a ordem crescente ou decrescente. "
@@ -2705,6 +3062,45 @@ with tab_geral:
         "Os indicadores do quadro geral apresentam os valores consolidados individualmente por instrumento. "
         "Os detalhes de rateio por fonte permanecem disponíveis na análise individual. "
         "Os saldos são estimativas gerenciais e não substituem a conferência do extrato bancário."
+    )
+
+    # Downloads exclusivos deste quadro, preservando os filtros ativos.
+    colunas_monetarias_resumo = [
+        "Repasse pactuado", "Contrapartida financeira", "Empenhado", "Repassado (OBs)",
+        "Medido", "Glosas", "Pago apurado", "Pago com repasse", "Pago com contrapartida",
+        "Saldo de repasse", "Saldo de contrapartida", "Medição a pagar", "Repasse necessário",
+    ]
+    excel_resumo = gerar_excel_quadro_formatado(
+        quadro_filtrado,
+        "Resumo financeiro — um convênio por linha",
+        "Resumo financeiro",
+        filtros_texto,
+        colunas_monetarias=colunas_monetarias_resumo,
+    )
+    pdf_resumo = gerar_pdf_quadro_formatado(
+        quadro_filtrado,
+        "RESUMO FINANCEIRO — UM CONVÊNIO POR LINHA",
+        filtros_texto,
+        colunas_monetarias=colunas_monetarias_resumo,
+        tipo_quadro="resumo",
+    )
+    st.markdown("**Baixar este quadro**")
+    resumo_excel_col, resumo_pdf_col = st.columns(2)
+    resumo_excel_col.download_button(
+        "Baixar resumo em Excel",
+        data=excel_resumo,
+        file_name="resumo_financeiro_transferegov.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+        key="download_resumo_financeiro_excel",
+    )
+    resumo_pdf_col.download_button(
+        "Baixar resumo em PDF",
+        data=pdf_resumo,
+        file_name="resumo_financeiro_transferegov.pdf",
+        mime="application/pdf",
+        use_container_width=True,
+        key="download_resumo_financeiro_pdf",
     )
 
     # O quadro de gestão recebe os mesmos filtros aplicados ao resumo financeiro.
@@ -2773,6 +3169,49 @@ with tab_geral:
                 "do saldo bancário e dos documentos de cada medição."
             )
 
+            # Downloads exclusivos da tabela de gestão, mantendo o destaque verde/amarelo.
+            colunas_monetarias_gestao = [
+                "MEDIÇÃO A PAGAR", "REPASSE NECESSÁRIO PARA QUITAR PENDÊNCIAS",
+                "SALDO DE REPASSE DISPONÍVEL", "CAPACIDADE ESTIMADA DE PAGAMENTO",
+                "SALDO DE REPASSE A COMPLEMENTAR",
+            ]
+            colunas_percentuais_gestao = ["COBERTURA DO REPASSE (%)"]
+            excel_gestao = gerar_excel_quadro_formatado(
+                oportunidades_pagamento,
+                "Gestão de disponibilidade para pagamento",
+                "Gestão de pagamento",
+                filtros_texto,
+                colunas_monetarias=colunas_monetarias_gestao,
+                colunas_percentuais=colunas_percentuais_gestao,
+                aplicar_cores_situacao=True,
+            )
+            pdf_gestao = gerar_pdf_quadro_formatado(
+                oportunidades_pagamento,
+                "GESTÃO DE DISPONIBILIDADE PARA PAGAMENTO",
+                filtros_texto,
+                colunas_monetarias=colunas_monetarias_gestao,
+                colunas_percentuais=colunas_percentuais_gestao,
+                tipo_quadro="gestao",
+            )
+            st.markdown("**Baixar este quadro**")
+            gestao_excel_col, gestao_pdf_col = st.columns(2)
+            gestao_excel_col.download_button(
+                "Baixar gestão em Excel",
+                data=excel_gestao,
+                file_name="gestao_disponibilidade_pagamento_transferegov.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key="download_gestao_pagamento_excel",
+            )
+            gestao_pdf_col.download_button(
+                "Baixar gestão em PDF",
+                data=pdf_gestao,
+                file_name="gestao_disponibilidade_pagamento_transferegov.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+                key="download_gestao_pagamento_pdf",
+            )
+
     colunas_status = [
         "MUNICÍPIO", COLUNA_TC, "NOME", "STATUS DA EXTRAÇÃO", "STATUS EMPENHOS",
         "STATUS OBS", "STATUS MEDIÇÕES", "ORIGEM DAS MEDIÇÕES",
@@ -2786,73 +3225,6 @@ with tab_geral:
     with st.expander("Conferências e qualidade da extração"):
         mostrar_tabela(status_view, ["Diferença OBs x GERCOMP"], 360)
 
-    # Exportação dos QUADROS GERAIS. Os arquivos reproduzem os filtros ativos,
-    # sem somar saldos entre TCs e sem agregar disponibilidade financeira.
-    colunas_monetarias_resumo = [
-        "Repasse pactuado", "Contrapartida financeira", "Empenhado", "Repassado (OBs)",
-        "Medido", "Glosas", "Pago apurado", "Pago com repasse", "Pago com contrapartida",
-        "Saldo de repasse", "Saldo de contrapartida", "Medição a pagar", "Repasse necessário",
-    ]
-    colunas_monetarias_gestao = [
-        "MEDIÇÃO A PAGAR", "REPASSE NECESSÁRIO PARA QUITAR PENDÊNCIAS",
-        "SALDO DE REPASSE DISPONÍVEL", "CAPACIDADE ESTIMADA DE PAGAMENTO",
-        "SALDO DE REPASSE A COMPLEMENTAR",
-    ]
-    planilhas_quadro_geral = {
-        "Resumo financeiro": quadro_filtrado,
-        "Gestão de pagamento": oportunidades_pagamento,
-        "Qualidade da extração": status_view,
-    }
-    excel_quadro_geral = gerar_excel_quadro_geral(
-        planilhas_quadro_geral,
-        {
-            "Resumo financeiro": colunas_monetarias_resumo,
-            "Gestão de pagamento": colunas_monetarias_gestao,
-            "Qualidade da extração": ["Diferença OBs x GERCOMP"],
-        },
-    )
-
-    filtros_ativos = []
-    if municipios_selecionados:
-        filtros_ativos.append("Municípios: " + ", ".join(municipios_selecionados))
-    if busca_tc.strip():
-        filtros_ativos.append(f"TC contém: {busca_tc.strip()}")
-    if busca_nome.strip():
-        filtros_ativos.append(f"Nome contém: {busca_nome.strip()}")
-    filtros_texto = " | ".join(filtros_ativos)
-    linhas_pdf_quadro_geral = montar_linhas_pdf_quadro_geral(
-        quadro_filtrado,
-        oportunidades_pagamento,
-        status_view,
-        filtros_texto,
-    )
-    pdf_quadro_geral = gerar_pdf_individual(
-        "Painel Gerencial TransfereGov — Quadro Geral",
-        linhas_pdf_quadro_geral,
-    )
-
-    st.markdown("**Exportar quadros do painel geral**")
-    st.caption(
-        "As exportações incluem o resumo financeiro, a gestão de disponibilidade para pagamento "
-        "e as conferências da extração. Os filtros aplicados acima são respeitados nos dois arquivos."
-    )
-    exp_excel, exp_pdf = st.columns(2)
-    exp_excel.download_button(
-        "Baixar quadros gerais em Excel",
-        data=excel_quadro_geral,
-        file_name="painel_transferegov_quadro_geral.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=True,
-        key="download_quadro_geral_excel",
-    )
-    exp_pdf.download_button(
-        "Baixar quadros gerais em PDF",
-        data=pdf_quadro_geral,
-        file_name="painel_transferegov_quadro_geral.pdf",
-        mime="application/pdf",
-        use_container_width=True,
-        key="download_quadro_geral_pdf",
-    )
 
 with tab_individual:
     st.subheader("Selecione um único convênio")
