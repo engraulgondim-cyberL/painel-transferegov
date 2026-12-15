@@ -419,7 +419,7 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
                 origem_medicao = "TransfereGov — nenhum valor medido apurado"
 
         pendente_repassar = (
-            total_medido - total_repassado_obs
+            max(0.0, float(total_medido) - float(total_repassado_obs))
             if pd.notna(total_medido) and pd.notna(total_repassado_obs)
             else float("nan")
         )
@@ -467,6 +467,10 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
                 if pd.notna(total_medido) and pd.notna(total_pago_considerado)
                 else float("nan")
             )
+        # Saldos de pendência não podem ser negativos. Eventual excedente
+        # de repasse ou pagamento não é apresentado como pendência.
+        if pd.notna(pendente_pagamento):
+            pendente_pagamento = max(0.0, float(pendente_pagamento))
 
         # Reajuste é uma parcela financeira e não representa avanço físico.
         # Por isso, a execução física usa somente o acumulado base da obra.
@@ -1150,29 +1154,30 @@ with tab_geral:
         "Nº DO INSTRUMENTO": "Convênio / TC",
         "NOME": "Nome",
         "OBJETO": "Objeto",
-        "TOTAL EMPENHADO": "Empenhado",
-        "TOTAL REPASSADO (SOMA DAS OBs)": "Total repassado (soma das OBs)",
-        "TOTAL MEDIDO": "Total medido — sem reajustes",
-        "TOTAL GLOSADO": "Total glosado — controle externo",
-        "TOTAL PAGO (CONSIDERADO)": "Pago — medições-base / documentos",
-        "PENDENTE DE REPASSE (MEDIDO - OBs)": "Pendente de repasse (medido − OBs)",
-        "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)": "Pendente de pagamento (conforme origem do pago)",
+        "TOTAL EMPENHADO": "Valor empenhado",
+        "TOTAL REPASSADO (SOMA DAS OBs)": "Total desembolsado",
+        "TOTAL MEDIDO": "Total medido",
+        "TOTAL GLOSADO": "Total glosado",
+        "TOTAL PAGO (CONSIDERADO)": "Total pago",
+        "PENDENTE DE REPASSE (MEDIDO - OBs)": "Saldo de medição sem cobertura de repasse",
+        "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)": "Saldo de medição a pagar",
     }
     quadro.rename(columns=mapa_nomes, inplace=True)
     colunas_valores = [
-        "Empenhado", "Total repassado (soma das OBs)",
-        "Total medido — sem reajustes", "Total glosado — controle externo",
-        "Pago — medições-base / documentos",
-        "Pendente de repasse (medido − OBs)",
-        "Pendente de pagamento (conforme origem do pago)",
+        "Valor empenhado", "Total desembolsado",
+        "Total medido", "Total glosado",
+        "Total pago",
+        "Saldo de medição sem cobertura de repasse",
+        "Saldo de medição a pagar",
     ]
     mostrar_tabela(quadro, colunas_valores, max(420, min(680, 36 * len(quadro) + 45)))
 
     st.caption(
-        "Critérios: repassado = soma das OBs emitidas; medido = último acumulado da medição-base, "
+        "Critérios: total desembolsado = soma das OBs emitidas; total medido = último acumulado da medição-base, "
         "sem reajustes. Para controle externo, o pago da visão principal considera somente a "
-        "situação da medição-base e o respectivo pagamento parcial. Os reajustes são exibidos "
-        "em aba própria e não alteram total medido, execução física ou pendências da medição-base."
+        "situação da medição-base e o respectivo pagamento parcial. Os saldos de medição sem cobertura de repasse "
+        "e de medição a pagar são limitados a zero, sem exibir valores negativos. Os reajustes são exibidos "
+        "em aba própria e não alteram total medido, execução física ou saldos da medição-base."
     )
 
     with st.expander("Conferências e qualidade da extração"):
@@ -1221,13 +1226,13 @@ with tab_individual:
 
     st.markdown("**Indicadores financeiros do convênio**")
     cards = [
-        ("TOTAL EMPENHADO", "Empenhado"),
-        ("TOTAL REPASSADO (SOMA DAS OBs)", "Total repassado — soma das OBs"),
-        ("TOTAL MEDIDO", "Total medido — sem reajustes"),
+        ("TOTAL EMPENHADO", "Valor empenhado"),
+        ("TOTAL REPASSADO (SOMA DAS OBs)", "Total desembolsado"),
+        ("TOTAL MEDIDO", "Total medido"),
         ("TOTAL GLOSADO", "Total glosado"),
-        ("TOTAL PAGO (CONSIDERADO)", "Pago — medição-base / documentos"),
-        ("PENDENTE DE REPASSE (MEDIDO - OBs)", "Pendente de repasse"),
-        ("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)", "Pendente de pagamento — medição-base"),
+        ("TOTAL PAGO (CONSIDERADO)", "Total pago"),
+        ("PENDENTE DE REPASSE (MEDIDO - OBs)", "Saldo de medição sem cobertura de repasse"),
+        ("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)", "Saldo de medição a pagar"),
     ]
     for inicio in range(0, len(cards), 3):
         colunas_cards = st.columns(3)
@@ -1332,7 +1337,7 @@ with tab_individual:
             {"Indicador": "Valor de repasse pactuado", "Valor": moeda(indicador.get("VALOR DE REPASSE"))},
             {"Indicador": "Total empenhado", "Valor": moeda(indicador.get("TOTAL EMPENHADO"))},
             {"Indicador": "Saldo a empenhar", "Valor": moeda(indicador.get("SALDO A EMPENHAR"))},
-            {"Indicador": "Total repassado — soma das OBs emitidas", "Valor": moeda(indicador.get("TOTAL REPASSADO (SOMA DAS OBs)"))},
+            {"Indicador": "Total desembolsado — soma das OBs emitidas", "Valor": moeda(indicador.get("TOTAL REPASSADO (SOMA DAS OBs)"))},
             {"Indicador": "OBs aguardando emissão (não incluídas no repasse)", "Valor": moeda(indicador.get("OBs AGUARDANDO EMISSÃO"))},
             {"Indicador": "Valor desembolsado informado pelo GERCOMP", "Valor": moeda(indicador.get("VALOR DESEMBOLSADO GERCOMP"))},
             {"Indicador": "Diferença entre soma das OBs e GERCOMP", "Valor": moeda(indicador.get("DIFERENÇA OBs X GERCOMP"))},
@@ -1352,17 +1357,17 @@ with tab_individual:
                 {"Indicador": "Valor devido após glosas", "Valor": moeda(indicador.get("VALOR DEVIDO APÓS GLOSAS"))},
                 {"Indicador": "Execução física — sem reajustes", "Valor": percentual(indicador.get("EXECUÇÃO FÍSICA (%)"))},
                 {"Indicador": "Total pago das medições-base", "Valor": moeda(indicador.get("TOTAL PAGO BASE EXTERNO"))},
-                {"Indicador": "Pendente de repasse — medição-base", "Valor": moeda(indicador.get("PENDENTE DE REPASSE (MEDIDO - OBs)"))},
-                {"Indicador": "Pendente de pagamento — medição-base", "Valor": moeda(indicador.get("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"))},
+                {"Indicador": "Saldo de medição sem cobertura de repasse", "Valor": moeda(indicador.get("PENDENTE DE REPASSE (MEDIDO - OBs)"))},
+                {"Indicador": "Saldo de medição a pagar", "Valor": moeda(indicador.get("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"))},
             ])
         else:
             quadro_obra = pd.DataFrame([
                 {"Indicador": "Valor total do acompanhamento", "Valor": moeda(indicador.get("VALOR TOTAL DA OBRA"))},
                 {"Indicador": "Total medido — acumulado final dos CTEFs", "Valor": moeda(indicador.get("TOTAL MEDIDO"))},
                 {"Indicador": "Execução física", "Valor": percentual(indicador.get("EXECUÇÃO FÍSICA (%)"))},
-                {"Indicador": "Pendente de repasse sobre o medido", "Valor": moeda(indicador.get("PENDENTE DE REPASSE (MEDIDO - OBs)"))},
+                {"Indicador": "Saldo de medição sem cobertura de repasse", "Valor": moeda(indicador.get("PENDENTE DE REPASSE (MEDIDO - OBs)"))},
                 {"Indicador": "Pago / liquidado — documentos", "Valor": moeda(indicador.get("TOTAL PAGO (CONSIDERADO)"))},
-                {"Indicador": "Pendente de pagamento — documentos", "Valor": moeda(indicador.get("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"))},
+                {"Indicador": "Saldo de medição a pagar", "Valor": moeda(indicador.get("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"))},
             ])
         st.dataframe(quadro_obra, use_container_width=True, hide_index=True)
 
