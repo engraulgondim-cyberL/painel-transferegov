@@ -392,6 +392,18 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
         documentos = linhas_tipo(operacionais, tc, "DOCUMENTO DE LIQUIDAÇÃO")
 
         repasse_pactuado = numero(instrumento.get("VALOR DE REPASSE"))
+        # Lê a contrapartida financeira do próprio registro do instrumento.
+        # Esta variável é usada no rateio por fonte e deve existir em cada TC,
+        # inclusive quando o campo estiver ausente (caso em que será NaN).
+        contrapartida_financeira = numero(
+            instrumento.get("CONTRAPARTIDA FINANCEIRA")
+        )
+        valor_contrapartida = numero(
+            instrumento.get("VALOR DA CONTRAPARTIDA")
+        )
+        contrapartida_bens_servicos = numero(
+            instrumento.get("CONTRAPARTIDA BENS E SERVIÇOS")
+        )
         total_obra = numero(instrumento.get("VALOR TOTAL DO ACOMPANHAMENTO"))
         cadastro_ext_tc = (cadastro_externo or {}).get(tc, {})
         total_obra_externa = numero(cadastro_ext_tc.get("VALOR TOTAL DA OBRA EXTERNA"))
@@ -589,9 +601,9 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
             ),
             "VALOR GLOBAL": numero(instrumento.get("VALOR GLOBAL")),
             "VALOR DE REPASSE": repasse_pactuado,
-            "VALOR DA CONTRAPARTIDA": numero(instrumento.get("VALOR DA CONTRAPARTIDA")),
-            "CONTRAPARTIDA FINANCEIRA PACTUADA": numero(instrumento.get("CONTRAPARTIDA FINANCEIRA")),
-            "CONTRAPARTIDA BENS E SERVIÇOS": numero(instrumento.get("CONTRAPARTIDA BENS E SERVIÇOS")),
+            "VALOR DA CONTRAPARTIDA": valor_contrapartida,
+            "CONTRAPARTIDA FINANCEIRA PACTUADA": contrapartida_financeira,
+            "CONTRAPARTIDA BENS E SERVIÇOS": contrapartida_bens_servicos,
             "TOTAL EMPENHADO": total_empenhado,
             "SALDO A EMPENHAR": saldo_empenhar,
             "TOTAL REPASSADO (SOMA DAS OBs)": total_repassado_obs,
