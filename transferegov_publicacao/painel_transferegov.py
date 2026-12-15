@@ -456,6 +456,17 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
         total_pago_considerado = (
             total_pago_base_externo if eh_controle_externo else total_pago_documental
         )
+
+        # Saldo estimado do convênio: total efetivamente desembolsado pelas OBs
+        # menos os pagamentos considerados no painel.
+        # Não limitar a zero: eventual saldo negativo deve permanecer visível
+        # para evidenciar divergência entre desembolsos e pagamentos apurados.
+        saldo_conta_convenio = (
+            float(total_repassado_obs) - float(total_pago_considerado)
+            if pd.notna(total_repassado_obs) and pd.notna(total_pago_considerado)
+            else float("nan")
+        )
+
         if eh_controle_externo:
             pendente_pagamento = (
                 externo_tc.get("PENDENTE PAGAMENTO BASE APOS GLOSAS EXTERNO", float("nan"))
@@ -515,6 +526,7 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
             "TOTAL PAGO (BASE DOCUMENTAL)": total_pago_documental,
             "TOTAL PAGO BASE EXTERNO": total_pago_base_externo,
             "TOTAL PAGO (CONSIDERADO)": total_pago_considerado,
+            "SALDO ESTIMADO DA CONTA DO CONVÊNIO": saldo_conta_convenio,
             "TOTAL REAJUSTES EXTERNO": total_reajuste_medid,
             "TOTAL REAJUSTES PAGOS EXTERNO": total_pago_reajuste_externo,
             "TOTAL REAJUSTES PENDENTES EXTERNO": reajuste_pendente_externo,
@@ -1144,6 +1156,7 @@ with tab_geral:
         "TOTAL MEDIDO",
         "TOTAL GLOSADO",
         "TOTAL PAGO (CONSIDERADO)",
+        "SALDO ESTIMADO DA CONTA DO CONVÊNIO",
         "PENDENTE DE REPASSE (MEDIDO - OBs)",
         "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)",
     ]
@@ -1159,6 +1172,7 @@ with tab_geral:
         "TOTAL MEDIDO": "Total medido",
         "TOTAL GLOSADO": "Total glosado",
         "TOTAL PAGO (CONSIDERADO)": "Total pago",
+        "SALDO ESTIMADO DA CONTA DO CONVÊNIO": "Saldo estimado da conta do convênio",
         "PENDENTE DE REPASSE (MEDIDO - OBs)": "Saldo de medição sem cobertura de repasse",
         "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)": "Saldo de medição a pagar",
     }
@@ -1167,6 +1181,7 @@ with tab_geral:
         "Valor empenhado", "Total desembolsado",
         "Total medido", "Total glosado",
         "Total pago",
+        "Saldo estimado da conta do convênio",
         "Saldo de medição sem cobertura de repasse",
         "Saldo de medição a pagar",
     ]
@@ -1176,7 +1191,9 @@ with tab_geral:
         "Critérios: total desembolsado = soma das OBs emitidas; total medido = último acumulado da medição-base, "
         "sem reajustes. Para controle externo, o pago da visão principal considera somente a "
         "situação da medição-base e o respectivo pagamento parcial. Os saldos de medição sem cobertura de repasse "
-        "e de medição a pagar são limitados a zero, sem exibir valores negativos. Os reajustes são exibidos "
+        "e de medição a pagar são limitados a zero, sem exibir valores negativos. O saldo estimado da conta "
+        "do convênio corresponde ao total desembolsado pelas OBs menos o total pago apurado no painel; "
+        "é uma estimativa gerencial, não substitui a consulta ao extrato bancário. Os reajustes são exibidos "
         "em aba própria e não alteram total medido, execução física ou saldos da medição-base."
     )
 
@@ -1231,6 +1248,7 @@ with tab_individual:
         ("TOTAL MEDIDO", "Total medido"),
         ("TOTAL GLOSADO", "Total glosado"),
         ("TOTAL PAGO (CONSIDERADO)", "Total pago"),
+        ("SALDO ESTIMADO DA CONTA DO CONVÊNIO", "Saldo estimado da conta do convênio"),
         ("PENDENTE DE REPASSE (MEDIDO - OBs)", "Saldo de medição sem cobertura de repasse"),
         ("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)", "Saldo de medição a pagar"),
     ]
@@ -1357,6 +1375,7 @@ with tab_individual:
                 {"Indicador": "Valor devido após glosas", "Valor": moeda(indicador.get("VALOR DEVIDO APÓS GLOSAS"))},
                 {"Indicador": "Execução física — sem reajustes", "Valor": percentual(indicador.get("EXECUÇÃO FÍSICA (%)"))},
                 {"Indicador": "Total pago das medições-base", "Valor": moeda(indicador.get("TOTAL PAGO BASE EXTERNO"))},
+                {"Indicador": "Saldo estimado da conta do convênio", "Valor": moeda(indicador.get("SALDO ESTIMADO DA CONTA DO CONVÊNIO"))},
                 {"Indicador": "Saldo de medição sem cobertura de repasse", "Valor": moeda(indicador.get("PENDENTE DE REPASSE (MEDIDO - OBs)"))},
                 {"Indicador": "Saldo de medição a pagar", "Valor": moeda(indicador.get("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"))},
             ])
