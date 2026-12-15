@@ -703,6 +703,286 @@ def coluna_existente(df, opcoes):
     return None
 
 
+
+def classificar_documentos_contrapartida(dados, instrumentos, medicoes_externas, limite=10000.0):
+    """Identifica documentos que podem representar pagamento de contrapartida.
+
+    A triagem só é executada para instrumentos com contrapartida financeira
+    pactuada positiva e com medições externas válidas. Para evitar falso
+    positivo, a presença de qualquer medição-base individual abaixo do limite
+    bloqueia a classificação automática de documentos pequenos no TC inteiro.
+
+    Os documentos classificados permanecem como POTENCIAIS: a regra é um
+    indício gerencial, não uma confirmação contábil da fonte do pagamento.
+    """
+    resultado = dados.copy()
+    col_classificacao = "CLASSIFICAÇÃO PAGAMENTO CONTRAPARTIDA"
+    col_motivo = "MOTIVO DA CLASSIFICAÇÃO DA CONTRAPARTIDA"
+    col_medicao_ref = "MEDIÇÃO DE REFERÊNCIA DA CONTRAPARTIDA"
+    col_percentual = "PERCENTUAL IMPLÍCITO DOCUMENTO/MEDIÇÃO (%)"
+    col_valor_potencial = "VALOR POTENCIAL DE CONTRAPARTIDA (R$)"
+
+    # As colunas ficam disponíveis na aba documental, mas a triagem pesada só
+    # é executada para instrumentos elegíveis.
+    resultado[col_classificacao] = ""
+    resultado[col_motivo] = ""
+    resultado[col_medicao_ref] = ""
+    resultado[col_percentual] = float("nan")
+    resultado[col_valor_potencial] = float("nan")
+
+    resumo = {}
+    if resultado.empty or instrumentos.empty or medicoes_externas.empty:
+        return resultado, resumo
+
+    if COLUNA_TC not in instrumentos.columns or COLUNA_TC not in resultado.columns:
+        return resultado, resumo
+
+    tipo_documento = resultado.get(
+        COLUNA_TIPO, pd.Series(index=resultado.index, dtype=object)
+    ).map(chave).eq(chave("DOCUMENTO DE LIQUIDAÇÃO"))
+
+    # Localiza as colunas uma única vez, sem percorrer registros de instrumentos
+    # que não tenham contrapartida financeira pactuada.
+    col_valor_medicao = coluna_existente(medicoes_externas, [
+        "VALOR MEDIDO NO PERÍODO (R$)",
+        "EMPRESA - PERÍODO (R$)",
+        "VALOR DA MEDIÇÃO (R$)",
+    ])
+    col_num_medicao = coluna_existente(medicoes_externas, [
+        "NÚMERO DA MEDIÇÃO", "Nº DA MEDIÇÃO", "NUMERO DA MEDICAO", "MEDIÇÃO"
+    ])
+    col_periodo = coluna_existente(medicoes_externas, [
+        "PERÍODO DA MEDIÇÃO", "PERÍODO", "DATA DA MEDIÇÃO"
+    ])
+
+    # Sem o valor individual da medição, não há base para concluir que não
+    # existem medições pequenas. A triagem fica suspensa por segurança.
+    if not col_valor_medicao:
+        return resultado, resumo
+
+    # Converte os números de TC uma única vez em cada base.
+    instrumentos_trabalho = instrumentos.copy()
+    instrumentos_trabalho["_TC_TRIAGEM"] = (
+        instrumentos_trabalho[COLUNA_TC].astype("string")
+        .str.replace(r"\.0$", "", regex=True).str.strip()
+    )
+    resultado_tc = (
+        resultado[COLUNA_TC].astype("string")
+        .str.replace(r"\.0$", "", regex=True).str.strip()
+    )
+
+    # Só processa documentos com indicação confiável de que entram no universo
+    # de pagamentos. Mantém compatibilidade com consolidados mais antigos.
+    coluna_considerar = coluna_existente(resultado, ["CONSIDERAR NO TOTAL PAGO"])
+    coluna_status = coluna_existente(resultado, ["STATUS DO DOCUMENTO"])
+    coluna_bruto = coluna_existente(resultado, ["VALOR BRUTO DO DOCUMENTO (R$)"])
+    coluna_valor_considerado = coluna_existente(resultado, [
+        "VALOR CONSIDERADO NO TOTAL PAGO (R$)"
+    ])
+    coluna_valor_original = coluna_existente(resultado, [
+        "VALOR ORIGINAL DO DOCUMENTO (R$)"
+    ])
+
+    for _, instrumento in instrumentos_trabalho.iterrows():
+        tc = texto(instrumento.get("_TC_TRIAGEM"))
+        if not tc:
+            continue
+
+        contrapartida = numero(instrumento.get("CONTRAPARTIDA FINANCEIRA"))
+        if pd.isna(contrapartida) or contrapartida <= 0:
+            # Não processa instrumentos sem contrapartida financeira registrada.
+            continue
+
+        documentos_idx = resultado.index[resultado_tc.eq(tc) & tipo_documento]
+        if len(documentos_idx) == 0:
+            resumo[tc] = {
+                "STATUS": "SEM DOCUMENTOS",
+                "MOTIVO": "Instrumento possui contrapartida financeira, mas não há documentos de liquidação extraídos.",
+                "TOTAL POTENCIAL": 0.0,
+                "QUANTIDADE POTENCIAL": 0,
+            }
+            continue
+
+        medicoes_tc = filtrar_tc(medicoes_externas, tc)
+        if medicoes_tc.empty:
+            resumo[tc] = {
+                "STATUS": "NÃO PROCESSADA",
+                "MOTIVO": "Não há medições externas vinculadas ao instrumento.",
+                "TOTAL POTENCIAL": 0.0,
+                "QUANTIDADE POTENCIAL": 0,
+            }
+            continue
+
+        # Considera somente linhas que efetivamente identificam uma medição.
+        if col_num_medicao:
+            numeros = medicoes_tc[col_num_medicao].map(texto)
+            medicoes_validas = medicoes_tc[numeros.ne("")].copy()
+        else:
+            medicoes_validas = medicoes_tc.copy()
+
+        if medicoes_validas.empty:
+            resumo[tc] = {
+                "STATUS": "NÃO PROCESSADA",
+                "MOTIVO": "A planilha externa não contém números de medição suficientes para validar o quadro.",
+                "TOTAL POTENCIAL": 0.0,
+                "QUANTIDADE POTENCIAL": 0,
+            }
+            continue
+
+        valores_medicoes = medicoes_validas[col_valor_medicao].apply(numero)
+        # Qualquer medição sem valor impede afirmar que não existe medição abaixo
+        # de R$ 10 mil. Valores iguais a zero também são tratados como não válidos.
+        medicao_sem_valor = valores_medicoes.isna().any()
+        valores_positivos = valores_medicoes[valores_medicoes.gt(0)]
+        if valores_positivos.empty or medicao_sem_valor:
+            motivo_bloqueio = (
+                "Há medições sem valor individual preenchido; não é possível excluir a existência de medição abaixo de R$ 10 mil."
+                if medicao_sem_valor else
+                "Não há valores individuais positivos de medição para realizar a comparação."
+            )
+            status_triagem = "NÃO PROCESSADA"
+            tem_medicao_pequena = False
+        else:
+            pequenas = valores_positivos[ valores_positivos.lt(limite) ]
+            tem_medicao_pequena = not pequenas.empty
+            motivo_bloqueio = (
+                f"Há {len(pequenas)} medição(ões) com valor inferior a R$ {limite:,.2f}; os documentos pequenos não serão classificados automaticamente."
+                if tem_medicao_pequena else ""
+            )
+            status_triagem = "CONCLUÍDA"
+
+        # Percentual configurado é usado apenas como verificação complementar.
+        # A ausência de taxa específica não impede marcar o documento como potencial.
+        percentual_configurado = PERCENTUAIS_CONTRAPARTIDA_POR_TC.get(tc, 1.01)
+        total_potencial = 0.0
+        quantidade_potencial = 0
+
+        for idx in documentos_idx:
+            linha_doc = resultado.loc[idx]
+
+            if coluna_considerar:
+                elegivel = chave(linha_doc.get(coluna_considerar)) in {"sim", "s", "true", "1"}
+                # Reconfere os critérios objetivos usados pelo painel para o total
+                # pago: documento ATIVO e valor bruto positivo, quando disponíveis.
+                if coluna_status:
+                    elegivel = elegivel and chave(linha_doc.get(coluna_status)) == "ativo"
+                if coluna_bruto:
+                    bruto = numero(linha_doc.get(coluna_bruto))
+                    elegivel = elegivel and pd.notna(bruto) and bruto > 0
+            else:
+                status_ativo = chave(linha_doc.get(coluna_status)) == "ativo" if coluna_status else False
+                bruto = numero(linha_doc.get(coluna_bruto)) if coluna_bruto else float("nan")
+                elegivel = status_ativo and pd.notna(bruto) and bruto > 0
+
+            if not elegivel:
+                resultado.at[idx, col_classificacao] = "FORA DO TOTAL PAGO"
+                resultado.at[idx, col_motivo] = "Documento não está marcado como elegível para o total pago."
+                continue
+
+            valor_doc = (
+                numero(linha_doc.get(coluna_valor_considerado))
+                if coluna_valor_considerado else float("nan")
+            )
+            if pd.isna(valor_doc) and coluna_valor_original:
+                valor_doc = numero(linha_doc.get(coluna_valor_original))
+
+            if pd.isna(valor_doc) or valor_doc <= 0:
+                resultado.at[idx, col_classificacao] = "NÃO CLASSIFICADO"
+                resultado.at[idx, col_motivo] = "Documento elegível sem valor de pagamento válido."
+                continue
+
+            if valor_doc >= limite:
+                resultado.at[idx, col_classificacao] = "NÃO CLASSIFICADO"
+                resultado.at[idx, col_motivo] = f"Valor igual ou superior a R$ {limite:,.2f}."
+                continue
+
+            if status_triagem == "NÃO PROCESSADA":
+                resultado.at[idx, col_classificacao] = "NÃO CLASSIFICADO"
+                resultado.at[idx, col_motivo] = motivo_bloqueio
+                continue
+
+            if tem_medicao_pequena:
+                resultado.at[idx, col_classificacao] = "NÃO CLASSIFICADO"
+                resultado.at[idx, col_motivo] = motivo_bloqueio
+                continue
+
+            # Não há medição-base inferior a R$ 10 mil: o documento é potencial.
+            total_potencial += float(valor_doc)
+            quantidade_potencial += 1
+            resultado.at[idx, col_valor_potencial] = float(valor_doc)
+
+            medicao_referencia = ""
+            percentual_implicito = float("nan")
+            motivo = (
+                "Documento inferior a R$ 10 mil e nenhuma medição-base individual do TC abaixo desse limite. "
+                "Classificação potencial; exige validação documental."
+            )
+            classificacao = "POTENCIAL CONTRAPARTIDA — SEM CORRESPONDÊNCIA PERCENTUAL"
+
+            if percentual_configurado is not None and pd.notna(percentual_configurado):
+                correspondencias = []
+                for med_idx, valor_medicao in valores_medicoes.items():
+                    if pd.isna(valor_medicao) or valor_medicao <= 0:
+                        continue
+                    esperado = float(valor_medicao) * float(percentual_configurado) / 100.0
+                    diferenca = abs(float(valor_doc) - esperado)
+                    # 0,02 ponto percentual acomoda pequenas diferenças de
+                    # arredondamento e variações entre 1,00% e 1,01% observadas.
+                    tolerancia = max(0.50, float(valor_medicao) * 0.0002)
+                    if diferenca <= tolerancia:
+                        numero_medicao = texto(medicoes_validas.loc[med_idx].get(col_num_medicao)) if col_num_medicao else ""
+                        periodo = texto(medicoes_validas.loc[med_idx].get(col_periodo)) if col_periodo else ""
+                        correspondencias.append((diferenca, valor_medicao, numero_medicao, periodo))
+
+                if correspondencias:
+                    classificacao = "POTENCIAL CONTRAPARTIDA — CORRESPONDÊNCIA PERCENTUAL"
+                    if len(correspondencias) == 1:
+                        _, valor_medicao_ref, numero_ref, periodo_ref = correspondencias[0]
+                        percentual_implicito = float(valor_doc) / float(valor_medicao_ref) * 100.0
+                        identificacao = f"Medição {numero_ref}" if numero_ref else "Medição correspondente"
+                        if periodo_ref:
+                            identificacao += f" — {periodo_ref}"
+                        medicao_referencia = identificacao
+                        detalhe_correspondencia = (
+                            f"Correspondência única com {identificacao.lower()}; percentual implícito: "
+                            f"{percentual_implicito:.4f}%."
+                        )
+                    else:
+                        medicao_referencia = f"{len(correspondencias)} medições compatíveis; vínculo individual não determinado"
+                        detalhe_correspondencia = (
+                            f"Foram encontradas {len(correspondencias)} medições compatíveis com "
+                            f"{percentual_configurado:.2f}%; não foi atribuído um número de medição específico."
+                        )
+                    motivo = (
+                        f"Documento inferior a R$ {limite:,.2f}; não há medições-base abaixo desse limite. "
+                        f"{detalhe_correspondencia} Classificação potencial, não confirmação contábil."
+                    )
+            else:
+                motivo = (
+                    "Documento inferior a R$ 10 mil e nenhuma medição-base individual do TC abaixo desse limite. "
+                    "Não há percentual configurado para confirmação complementar; classificação potencial."
+                )
+
+            resultado.at[idx, col_classificacao] = classificacao
+            resultado.at[idx, col_motivo] = motivo
+            resultado.at[idx, col_medicao_ref] = medicao_referencia
+            resultado.at[idx, col_percentual] = percentual_implicito
+
+        resumo[tc] = {
+            "STATUS": (
+                "BLOQUEADA — MEDIÇÃO ABAIXO DE R$ 10 MIL"
+                if status_triagem == "CONCLUÍDA" and tem_medicao_pequena
+                else status_triagem
+            ),
+            "MOTIVO": motivo_bloqueio or (
+                "Nenhuma medição-base individual abaixo de R$ 10 mil. Documentos elegíveis inferiores a esse valor foram marcados como potenciais."
+            ),
+            "TOTAL POTENCIAL": round(total_potencial, 2),
+            "QUANTIDADE POTENCIAL": quantidade_potencial,
+        }
+
+    return resultado, resumo
+
 def preparar_medicoes_externas(planilhas):
     """
     Lê os dados manuais dos convênios com controle externo.
@@ -1217,6 +1497,12 @@ if bytes_medicoes_externas is not None:
         resumo_medicoes_externas = {}
         cadastro_externo = {}
 
+# Triagem de possíveis pagamentos de contrapartida: somente instrumentos com
+# contrapartida financeira pactuada positiva e dados externos de medição válidos.
+dados, resumo_triagem_contrapartida = classificar_documentos_contrapartida(
+    dados, instrumentos, medicoes_externas
+)
+
 indicadores = construir_indicadores(
     instrumentos,
     dados,
@@ -1715,6 +2001,34 @@ with tab_individual:
         st.write(
             f"Total dos documentos de liquidação: {moeda(indicador.get('TOTAL PAGO (BASE DOCUMENTAL)'))}"
         )
+
+        triagem_contra = resumo_triagem_contrapartida.get(str(tc_selecionado), {})
+        contrapartida_financeira_tc = numero(ficha.get("CONTRAPARTIDA FINANCEIRA"))
+        if pd.isna(contrapartida_financeira_tc) or contrapartida_financeira_tc <= 0:
+            st.info(
+                "Triagem de contrapartida não executada: este instrumento não possui "
+                "contrapartida financeira pactuada positiva registrada."
+            )
+        elif not triagem_contra:
+            st.info(
+                "Triagem de contrapartida não executada: não há dados externos de medição "
+                "suficientes para realizar a comparação."
+            )
+        else:
+            total_potencial = float(triagem_contra.get("TOTAL POTENCIAL", 0.0) or 0.0)
+            quantidade_potencial = int(triagem_contra.get("QUANTIDADE POTENCIAL", 0) or 0)
+            m1, m2 = st.columns(2)
+            m1.metric("Potencial contrapartida em documentos", moeda(total_potencial))
+            m2.metric("Documentos potenciais", quantidade_potencial)
+            st.caption(
+                f"Status da triagem: {triagem_contra.get('STATUS', 'Não informado')}. "
+                f"{triagem_contra.get('MOTIVO', '')}"
+            )
+            st.caption(
+                "A classificação é um indício gerencial: os documentos potenciais não são "
+                "automaticamente confirmados como contrapartida nem alteram os cálculos de "
+                "total pago, rateio ou saldos do instrumento."
+            )
         if chave(ficha.get("STATUS MEDIÇÕES", "")) == "controle externo":
             st.caption(
                 "Para este convênio, o indicador 'Pago' do painel é apurado pela planilha externa "
@@ -1736,8 +2050,28 @@ with tab_individual:
             "TRIBUTOS DO DOCUMENTO (R$)", "CONTRIBUIÇÕES DO DOCUMENTO (R$)",
             "OUTRAS RETENÇÕES DO DOCUMENTO (R$)", "STATUS DO DOCUMENTO",
             "CONSIDERAR NO TOTAL PAGO", "VALOR CONSIDERADO NO TOTAL PAGO (R$)",
+            "CLASSIFICAÇÃO PAGAMENTO CONTRAPARTIDA",
+            "VALOR POTENCIAL DE CONTRAPARTIDA (R$)",
+            "MEDIÇÃO DE REFERÊNCIA DA CONTRAPARTIDA",
+            "PERCENTUAL IMPLÍCITO DOCUMENTO/MEDIÇÃO (%)",
+            "MOTIVO DA CLASSIFICAÇÃO DA CONTRAPARTIDA",
         ] if c in documentos.columns]
-        mostrar_tabela(documentos[cols_docs], [c for c in cols_docs if "(R$)" in c], 460)
+        documentos_exibicao = documentos[cols_docs].copy()
+        coluna_valor_potencial = "VALOR POTENCIAL DE CONTRAPARTIDA (R$)"
+        coluna_percentual_implicito = "PERCENTUAL IMPLÍCITO DOCUMENTO/MEDIÇÃO (%)"
+        if coluna_valor_potencial in documentos_exibicao.columns:
+            documentos_exibicao[coluna_valor_potencial] = documentos_exibicao[
+                coluna_valor_potencial
+            ].apply(moeda_apuracao)
+        if coluna_percentual_implicito in documentos_exibicao.columns:
+            documentos_exibicao[coluna_percentual_implicito] = documentos_exibicao[
+                coluna_percentual_implicito
+            ].apply(percentual_preciso)
+        colunas_monetarias_docs = [
+            c for c in cols_docs
+            if "(R$)" in c and c != coluna_valor_potencial
+        ]
+        mostrar_tabela(documentos_exibicao, colunas_monetarias_docs, 460)
 
     with tab_controle:
         cols_controle = [c for c in [
