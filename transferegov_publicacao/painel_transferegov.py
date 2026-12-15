@@ -94,21 +94,23 @@ st.markdown(
             border: 1px solid #3b4655; border-radius: 8px;
         }
         table.quadro-geral-tabela {
-            width: 100%; min-width: 1500px; table-layout: fixed;
-            border-collapse: collapse; font-size: 12px;
+            width: 100%; min-width: 1650px; table-layout: fixed;
+            border-collapse: collapse; font-size: 14px;
         }
         .quadro-geral-tabela thead th {
             position: sticky; top: 0; z-index: 2;
-            height: 76px; min-height: 76px; padding: 10px 7px;
+            height: 88px; min-height: 88px; padding: 12px 8px;
             background: #202833; color: #f8fafc;
-            border: 1px solid #3b4655; font-weight: 700;
+            border: 1px solid #3b4655; font-size: 13px; font-weight: 700;
             text-align: center; vertical-align: middle;
             white-space: normal; overflow-wrap: anywhere;
-            word-break: normal; line-height: 1.15;
+            word-break: normal; line-height: 1.25;
         }
         .quadro-geral-tabela tbody td {
-            padding: 8px 7px; border: 1px solid #3b4655;
-            color: inherit; text-align: center; vertical-align: middle;
+            padding: 11px 8px; border: 1px solid #3b4655;
+            color: inherit; font-size: 14px; line-height: 1.35;
+            font-variant-numeric: tabular-nums;
+            text-align: center; vertical-align: middle;
             white-space: normal; overflow-wrap: anywhere;
         }
         .quadro-geral-tabela th:nth-child(1), .quadro-geral-tabela td:nth-child(1) {width: 115px;}
