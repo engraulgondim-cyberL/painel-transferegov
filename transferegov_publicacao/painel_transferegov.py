@@ -913,6 +913,93 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
     return pd.DataFrame(linhas)
 
 
+def construir_oportunidades_pagamento(indicadores):
+    """Identifica TCs com medição pendente e saldo estimado de repasse disponível.
+
+    A classificação compara o saldo atual de repasse com a parcela de repasse
+    necessária para pagar as medições pendentes. A capacidade estimada converte
+    o saldo de repasse em valor total de medição, respeitando a participação do
+    repasse (100%, 99% ou 99,85%). Não confirma disponibilidade de contrapartida.
+    """
+    if indicadores is None or indicadores.empty:
+        return pd.DataFrame()
+
+    linhas = []
+    for _, linha in indicadores.iterrows():
+        tc = texto(linha.get(COLUNA_TC, ""))
+        pendente = numero(linha.get("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"))
+        saldo_repasse = numero(linha.get("SALDO ESTIMADO DE REPASSE"))
+        contrapartida = numero(linha.get("CONTRAPARTIDA FINANCEIRA PACTUADA"))
+
+        # Só classifica quando há dados suficientes e valor pendente positivo.
+        if pd.isna(pendente) or pd.isna(saldo_repasse) or pendente <= 0 or saldo_repasse <= 0:
+            continue
+
+        percentual_contra = percentual_contrapartida_para_cobertura(tc, contrapartida)
+        if pd.isna(percentual_contra):
+            continue
+        percentual_repasse = max(0.0, 100.0 - float(percentual_contra)) / 100.0
+        if percentual_repasse <= 0:
+            continue
+
+        repasse_necessario = round(float(pendente) * percentual_repasse, 2)
+        if repasse_necessario <= 0:
+            continue
+
+        saldo_disponivel = max(0.0, float(saldo_repasse))
+        capacidade_pagamento = min(float(pendente), saldo_disponivel / percentual_repasse)
+        capacidade_pagamento = round(max(0.0, capacidade_pagamento), 2)
+        cobertura = min(100.0, saldo_disponivel / repasse_necessario * 100.0)
+        situacao = "INTEGRAL" if saldo_disponivel + 0.01 >= repasse_necessario else "PARCIAL"
+
+        linhas.append({
+            "SITUAÇÃO": situacao,
+            "ORDEM SITUAÇÃO": 0 if situacao == "INTEGRAL" else 1,
+            "MUNICÍPIO": texto(linha.get("MUNICÍPIO", "")),
+            COLUNA_TC: tc,
+            "NOME": texto(linha.get("NOME", "")),
+            "MEDIÇÃO A PAGAR": round(float(pendente), 2),
+            "REPASSE NECESSÁRIO PARA QUITAR PENDÊNCIAS": repasse_necessario,
+            "SALDO DE REPASSE DISPONÍVEL": round(saldo_disponivel, 2),
+            "CAPACIDADE ESTIMADA DE PAGAMENTO": capacidade_pagamento,
+            "COBERTURA DO REPASSE (%)": round(cobertura, 2),
+            "SALDO DE REPASSE A COMPLEMENTAR": round(max(0.0, repasse_necessario - saldo_disponivel), 2),
+        })
+
+    if not linhas:
+        return pd.DataFrame()
+    resultado = pd.DataFrame(linhas)
+    return resultado.sort_values(
+        ["ORDEM SITUAÇÃO", "CAPACIDADE ESTIMADA DE PAGAMENTO"],
+        ascending=[True, False],
+    ).drop(columns=["ORDEM SITUAÇÃO"]).reset_index(drop=True)
+
+
+def estilizar_oportunidades_pagamento(df):
+    """Aplica destaque verde para quitação integral e amarelo para parcial."""
+    if df is None or df.empty:
+        return df
+
+    def cor_linha(linha):
+        if linha.get("SITUAÇÃO") == "INTEGRAL":
+            estilo = "background-color: #dcfce7; color: #14532d;"
+        else:
+            estilo = "background-color: #fef3c7; color: #78350f;"
+        return [estilo] * len(linha)
+
+    colunas_moeda = [
+        "MEDIÇÃO A PAGAR",
+        "SALDO DE REPASSE DISPONÍVEL",
+        "REPASSE NECESSÁRIO PARA QUITAR PENDÊNCIAS",
+        "CAPACIDADE ESTIMADA DE PAGAMENTO",
+        "SALDO DE REPASSE A COMPLEMENTAR",
+    ]
+    formatos = {c: moeda for c in colunas_moeda if c in df.columns}
+    if "COBERTURA DO REPASSE (%)" in df.columns:
+        formatos["COBERTURA DO REPASSE (%)"] = lambda v: f"{numero(v):.1f}%".replace(".", ",")
+    return df.style.apply(cor_linha, axis=1).format(formatos, na_rep="Não apurado")
+
+
 def data_mais_recente(df, coluna):
     if df.empty or coluna not in df.columns:
         return ""
@@ -2008,6 +2095,47 @@ tab_geral, tab_individual = st.tabs([
 ])
 
 with tab_geral:
+    st.subheader("Gestão de disponibilidade para pagamento")
+    st.caption(
+        "Identifica obras com medições pendentes e saldo estimado de repasse disponível. "
+        "Verde: o saldo cobre integralmente a parcela de repasse das pendências. "
+        "Amarelo: o saldo permite pagamento parcial."
+    )
+
+    oportunidades_pagamento = construir_oportunidades_pagamento(indicadores)
+    if oportunidades_pagamento.empty:
+        st.info(
+            "Não há, nos dados apurados, obras com medição pendente e saldo positivo "
+            "de repasse que possam ser classificadas para pagamento."
+        )
+    else:
+        quantidade_integral = int(oportunidades_pagamento["SITUAÇÃO"].eq("INTEGRAL").sum())
+        quantidade_parcial = int(oportunidades_pagamento["SITUAÇÃO"].eq("PARCIAL").sum())
+        total_saldo_disponivel = float(oportunidades_pagamento["SALDO DE REPASSE DISPONÍVEL"].sum())
+        total_capacidade = float(oportunidades_pagamento["CAPACIDADE ESTIMADA DE PAGAMENTO"].sum())
+
+        metrica1, metrica2, metrica3, metrica4 = st.columns(4)
+        metrica1.metric("Obras com cobertura integral", quantidade_integral)
+        metrica2.metric("Obras com cobertura parcial", quantidade_parcial)
+        metrica3.metric("Saldo de repasse disponível", moeda(total_saldo_disponivel))
+        metrica4.metric("Capacidade estimada de pagamento", moeda(total_capacidade))
+
+        st.dataframe(
+            estilizar_oportunidades_pagamento(oportunidades_pagamento),
+            use_container_width=True,
+            hide_index=True,
+            height=min(620, 120 + 42 * len(oportunidades_pagamento)),
+            key="quadro_oportunidades_pagamento",
+        )
+        st.caption(
+            "A capacidade estimada converte o saldo de repasse disponível em valor total de medição, "
+            "considerando 100% de repasse quando não há contrapartida financeira, 99% para contrapartida "
+            "de 1% e 99,85% para contrapartida de 0,15%. A classificação não confirma a disponibilidade "
+            "da contrapartida nem substitui a conferência do saldo bancário e dos documentos da medição. "
+            "Os saldos pertencem a cada TC e não podem ser transferidos entre convênios."
+        )
+
+    st.divider()
     st.subheader("Resumo financeiro — um convênio por linha")
     st.caption(
         "Cada linha representa um instrumento. Os valores não são somados entre convênios. "
