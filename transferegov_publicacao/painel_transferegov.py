@@ -89,34 +89,9 @@ st.markdown(
             background: #202833; margin: 5px 0 12px 0;
         }
         div[data-testid="stDataFrame"] {border: 1px solid #3b4655; border-radius: 8px;}
-        .quadro-geral-scroll {
-            width: 100%; max-height: 680px; overflow: auto;
-            border: 1px solid #3b4655; border-radius: 8px;
-        }
-        table.quadro-geral-tabela {
-            width: 100%; min-width: 1650px; table-layout: fixed;
-            border-collapse: collapse; font-size: 14px;
-        }
-        .quadro-geral-tabela thead th {
-            position: sticky; top: 0; z-index: 2;
-            height: 88px; min-height: 88px; padding: 12px 8px;
-            background: #202833; color: #f8fafc;
-            border: 1px solid #3b4655; font-size: 13px; font-weight: 700;
-            text-align: center; vertical-align: middle;
-            white-space: normal; overflow-wrap: anywhere;
-            word-break: normal; line-height: 1.25;
-        }
-        .quadro-geral-tabela tbody td {
-            padding: 11px 8px; border: 1px solid #3b4655;
-            color: inherit; font-size: 14px; line-height: 1.35;
-            font-variant-numeric: tabular-nums;
-            text-align: center; vertical-align: middle;
-            white-space: normal; overflow-wrap: anywhere;
-        }
-        .quadro-geral-tabela th:nth-child(1), .quadro-geral-tabela td:nth-child(1) {width: 115px;}
-        .quadro-geral-tabela th:nth-child(2), .quadro-geral-tabela td:nth-child(2) {width: 100px;}
-        .quadro-geral-tabela th:nth-child(3), .quadro-geral-tabela td:nth-child(3) {
-            width: 200px; text-align: left;
+        div[data-testid="stDataFrame"] {
+            border: 1px solid #3b4655;
+            border-radius: 8px;
         }
         div[data-testid="stTabs"] button {font-weight: 600;}
     </style>
@@ -272,22 +247,30 @@ def mostrar_tabela(df, colunas_moeda=None, altura=420):
     )
 
 
-def mostrar_quadro_geral(df, colunas_moeda=None):
-    """Exibe o quadro geral com cabeçalhos altos, compactos e quebrados em linhas."""
+def mostrar_quadro_geral(df, colunas_moeda=None, colunas_nao_apuradas=None, altura=680):
+    """Exibe o quadro em grade interativa, preservando dados numéricos para ordenação."""
     if df is None or df.empty:
         st.info("Não há registros para exibir.")
         return
-    quadro_formatado = formatar_tabela(df, colunas_moeda)
-    tabela_html = quadro_formatado.to_html(
-        index=False,
-        escape=True,
-        border=0,
-        classes="quadro-geral-tabela",
-        justify="center",
-    )
-    st.markdown(
-        f'<div class="quadro-geral-scroll">{tabela_html}</div>',
-        unsafe_allow_html=True,
+
+    colunas_moeda = colunas_moeda or []
+    colunas_nao_apuradas = set(colunas_nao_apuradas or [])
+    formatadores = {}
+    for coluna in colunas_moeda:
+        if coluna in df.columns:
+            formatadores[coluna] = (
+                moeda_apuracao if coluna in colunas_nao_apuradas else moeda
+            )
+
+    # Styler altera somente a apresentação. Os valores subjacentes continuam
+    # numéricos, permitindo ordenar corretamente valores monetários na grade.
+    quadro_estilizado = df.style.format(formatadores, na_rep="Não apurado")
+    st.dataframe(
+        quadro_estilizado,
+        use_container_width=True,
+        hide_index=True,
+        height=altura,
+        key="quadro_geral_interativo",
     )
 
 
@@ -2027,18 +2010,70 @@ with tab_geral:
         "Medição a pagar",
     ]
 
-    # Preserva a indicação de ausência de apuração apenas nos quatro campos
-    # estimados de rateio; os demais valores seguem a regra monetária geral.
-    for coluna in [
+    # Filtros operacionais do quadro geral. As colunas monetárias permanecem
+    # numéricas até a renderização para que a ordenação seja quantitativa.
+    st.markdown("**Filtros do quadro**")
+    filtro_col1, filtro_col2, filtro_col3 = st.columns([1.25, 1, 1.35])
+    municipios_disponiveis = sorted(
+        quadro["Município"].dropna().astype(str).str.strip().loc[lambda x: x != ""].unique().tolist()
+    ) if "Município" in quadro.columns else []
+
+    with filtro_col1:
+        municipios_selecionados = st.multiselect(
+            "Município",
+            options=municipios_disponiveis,
+            default=[],
+            key="filtro_quadro_municipio",
+            placeholder="Todos os municípios",
+        )
+    with filtro_col2:
+        busca_tc = st.text_input(
+            "Convênio / TC",
+            placeholder="Digite o número do TC",
+            key="filtro_quadro_tc",
+        )
+    with filtro_col3:
+        busca_nome = st.text_input(
+            "Nome",
+            placeholder="Pesquisar nome do convenente",
+            key="filtro_quadro_nome",
+        )
+
+    quadro_filtrado = quadro.copy()
+    if municipios_selecionados and "Município" in quadro_filtrado.columns:
+        quadro_filtrado = quadro_filtrado[
+            quadro_filtrado["Município"].astype(str).isin(municipios_selecionados)
+        ]
+    if busca_tc and "Convênio / TC" in quadro_filtrado.columns:
+        quadro_filtrado = quadro_filtrado[
+            quadro_filtrado["Convênio / TC"].fillna("").astype(str).str.contains(
+                busca_tc.strip(), case=False, regex=False, na=False
+            )
+        ]
+    if busca_nome and "Nome" in quadro_filtrado.columns:
+        quadro_filtrado = quadro_filtrado[
+            quadro_filtrado["Nome"].fillna("").astype(str).str.contains(
+                busca_nome.strip(), case=False, regex=False, na=False
+            )
+        ]
+
+    st.caption(
+        f"Exibindo {len(quadro_filtrado)} de {len(quadro)} instrumentos. "
+        "Para classificar, clique no cabeçalho da coluna e escolha a ordem crescente ou decrescente. "
+        "A lupa da tabela permite pesquisar em todas as colunas."
+    )
+    colunas_sem_apuracao = [
         "Pago com repasse",
         "Pago com contrapartida",
         "Saldo de repasse",
         "Saldo de contrapartida",
-    ]:
-        if coluna in quadro.columns:
-            quadro[coluna] = quadro[coluna].apply(moeda_apuracao)
-
-    mostrar_quadro_geral(quadro, colunas_valores)
+    ]
+    mostrar_quadro_geral(
+        quadro_filtrado,
+        colunas_valores,
+        colunas_nao_apuradas=colunas_sem_apuracao,
+        altura=680,
+    )
 
     st.caption(
         "Os indicadores do quadro geral apresentam os valores consolidados individualmente por instrumento. "
