@@ -123,15 +123,17 @@ def numero(valor):
 
 
 def moeda(valor):
+    # Ausência de apuração é exibida como zero, conforme critério gerencial:
+    # valores efetivamente medidos continuam sendo preservados.
     n = numero(valor)
     if pd.isna(n):
-        return "Não apurado"
+        n = 0.0
     return f"R$ {n:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
 def percentual(valor):
     if valor is None or pd.isna(valor):
-        return "Não apurado"
+        valor = 0.0
     return f"{valor:.1f}%".replace(".", ",")
 
 
@@ -392,21 +394,29 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
             else:
                 total_medido = float("nan")
                 origem_medicao = "Controle externo — sem lançamento válido"
+        elif pd.notna(acumulado_ctefs):
+            # Mesmo quando o acompanhamento está PARCIAL (por exemplo, uma
+            # submeta ainda sem detalhamento), considera o acumulado efetivamente
+            # medido nas submetas que já possuem medições.
+            total_medido_base = acumulado_ctefs
+            total_medido = acumulado_ctefs
+            origem_medicao = "TransfereGov — acumulado das medições disponíveis"
         elif status_med == "sem medicoes":
             total_medido_base = 0.0
             total_medido = 0.0
             origem_medicao = "TransfereGov — sem medições"
-        elif status_med and status_med != "sucesso":
-            total_medido = float("nan")
-            origem_medicao = f"TransfereGov — status {texto(instrumento.get('STATUS MEDIÇÕES'))}"
-        elif pd.notna(acumulado_ctefs):
-            total_medido_base = acumulado_ctefs
-            total_medido = acumulado_ctefs
-        elif not status_med:
-            total_medido_base = numero(instrumento.get("VALOR REALIZADO DO ACOMPANHAMENTO"))
-            total_medido = total_medido_base
         else:
-            total_medido = float("nan")
+            # Na ausência de acumulado por CTEF, aproveita o valor realizado
+            # do resumo físico-financeiro, inclusive em extrações parciais.
+            valor_realizado = numero(instrumento.get("VALOR REALIZADO DO ACOMPANHAMENTO"))
+            if pd.notna(valor_realizado):
+                total_medido_base = valor_realizado
+                total_medido = valor_realizado
+                origem_medicao = "TransfereGov — valor realizado do acompanhamento"
+            else:
+                total_medido_base = 0.0
+                total_medido = 0.0
+                origem_medicao = "TransfereGov — nenhum valor medido apurado"
 
         pendente_repassar = (
             total_medido - total_repassado_obs
