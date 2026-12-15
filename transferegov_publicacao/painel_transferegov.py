@@ -419,9 +419,24 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
         # da medição e do reajuste, utilizando o campo de pagamento parcial.
         status_docs = instrumento.get("STATUS DOCUMENTOS DE LIQUIDAÇÃO", "")
         if status_permite_soma(status_docs, {"sucesso", "sem documentos"}, documentos):
-            total_pago_documental = somar_coluna(
-                documentos, "VALOR ORIGINAL DO DOCUMENTO (R$)"
-            )
+            # O robô novo já entrega o valor elegível por documento.
+            # Compatibilidade: em planilhas antigas, aplica a mesma regra
+            # diretamente usando status ATIVO e valor bruto positivo.
+            if "VALOR CONSIDERADO NO TOTAL PAGO (R$)" in documentos.columns:
+                total_pago_documental = somar_coluna(
+                    documentos, "VALOR CONSIDERADO NO TOTAL PAGO (R$)"
+                )
+            elif {"STATUS DO DOCUMENTO", "VALOR BRUTO DO DOCUMENTO (R$)"}.issubset(documentos.columns):
+                status_ativo = documentos["STATUS DO DOCUMENTO"].fillna("").map(chave).eq("ativo")
+                bruto_positivo = documentos["VALOR BRUTO DO DOCUMENTO (R$)"].apply(numero).fillna(0).gt(0)
+                elegiveis = documentos[status_ativo & bruto_positivo]
+                total_pago_documental = somar_coluna(
+                    elegiveis, "VALOR ORIGINAL DO DOCUMENTO (R$)"
+                )
+            else:
+                total_pago_documental = somar_coluna(
+                    documentos, "VALOR ORIGINAL DO DOCUMENTO (R$)"
+                )
         else:
             total_pago_documental = float("nan")
 
@@ -1456,8 +1471,10 @@ with tab_individual:
             )
         else:
             st.caption(
-                "O cálculo documental utiliza o VALOR ORIGINAL DO DOCUMENTO. Esse dado, isoladamente, "
-                "não comprova a efetivação do pagamento bancário."
+                "O cálculo documental considera somente documentos ATIVOS com VALOR BRUTO positivo. "
+                "Documentos inativos ou com valor bruto zero permanecem visíveis para auditoria, "
+                "mas não entram no total pago. O valor original, isoladamente, não comprova "
+                "a efetivação do pagamento bancário."
             )
         cols_docs = [c for c in [
             COLUNA_TC, "ID DOCUMENTO DE LIQUIDAÇÃO", "DATA DE EMISSÃO DO DOCUMENTO",
@@ -1465,6 +1482,7 @@ with tab_individual:
             "VALOR ORIGINAL DO DOCUMENTO (R$)", "VALOR BRUTO DO DOCUMENTO (R$)",
             "TRIBUTOS DO DOCUMENTO (R$)", "CONTRIBUIÇÕES DO DOCUMENTO (R$)",
             "OUTRAS RETENÇÕES DO DOCUMENTO (R$)", "STATUS DO DOCUMENTO",
+            "CONSIDERAR NO TOTAL PAGO", "VALOR CONSIDERADO NO TOTAL PAGO (R$)",
         ] if c in documentos.columns]
         mostrar_tabela(documentos[cols_docs], [c for c in cols_docs if "(R$)" in c], 460)
 
