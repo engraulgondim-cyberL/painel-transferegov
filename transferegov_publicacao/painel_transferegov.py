@@ -428,7 +428,7 @@ def status_permite_soma(status, aprovados, df):
     return not df.empty
 
 
-def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadastro_externo=None):
+def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadastro_externo=None, resumo_triagem_contrapartida=None):
     """Calcula cada indicador por TC, sem somar convênios entre si."""
     linhas = []
     for _, instrumento in instrumentos.iterrows():
@@ -634,12 +634,55 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
                 else float("nan")
             )
 
-        # Rateio por fonte somente com percentuais expressamente confirmados.
-        # O TC 974759 possui contrapartida, mas ainda não tem taxa fixa confirmada;
-        # nesse caso o painel preserva o total pago, mas não inventa a distribuição.
-        rateio_fontes = calcular_rateio_por_fonte(
-            tc, contrapartida_financeira, total_repassado_obs, total_pago_para_rateio
+        # Quando a triagem documental identifica pagamentos potenciais de
+        # contrapartida, esse valor passa a ser a referência de pagamento da fonte.
+        # Para contratos comuns, o valor potencial já integra o total documental:
+        # subtrai-se da parcela atribuída ao repasse para evitar dupla contagem.
+        # Para controle externo, os documentos de liquidação são uma trilha
+        # complementar à medição-base; por isso o potencial é somado à parcela
+        # documentalmente identificada, sem reduzir o pagamento-base externo.
+        triagem_tc = (resumo_triagem_contrapartida or {}).get(str(tc), {})
+        pagamento_contrapartida_documental = numero(
+            triagem_tc.get("TOTAL POTENCIAL", 0.0)
         )
+        if pd.isna(pagamento_contrapartida_documental) or pagamento_contrapartida_documental < 0:
+            pagamento_contrapartida_documental = 0.0
+
+        if pagamento_contrapartida_documental > 0:
+            if eh_controle_externo:
+                pagamento_repasse_apurado = (
+                    float(total_pago_para_rateio)
+                    if pd.notna(total_pago_para_rateio) else float("nan")
+                )
+            else:
+                pagamento_repasse_apurado = (
+                    max(0.0, float(total_pago_para_rateio) - float(pagamento_contrapartida_documental))
+                    if pd.notna(total_pago_para_rateio) else float("nan")
+                )
+
+            saldo_repasse_apurado = (
+                round(float(total_repassado_obs) - pagamento_repasse_apurado, 2)
+                if pd.notna(total_repassado_obs) and pd.notna(pagamento_repasse_apurado)
+                else float("nan")
+            )
+            saldo_contrapartida_apurado = (
+                round(float(contrapartida_financeira) - float(pagamento_contrapartida_documental), 2)
+                if pd.notna(contrapartida_financeira) else float("nan")
+            )
+            rateio_fontes = {
+                "PERCENTUAL CONTRAPARTIDA FINANCEIRA (%)": float("nan"),
+                "STATUS DO RATEIO POR FONTE": "Contrapartida identificada em documentos de liquidação — classificação potencial",
+                "TOTAL PAGO ESTIMADO COM REPASSE": pagamento_repasse_apurado,
+                "TOTAL PAGO ESTIMADO COM CONTRAPARTIDA": float(pagamento_contrapartida_documental),
+                "SALDO ESTIMADO DE REPASSE": saldo_repasse_apurado,
+                "SALDO ESTIMADO DE CONTRAPARTIDA": saldo_contrapartida_apurado,
+            }
+        else:
+            # Sem documentos potenciais identificados, preserva o rateio
+            # percentual anterior, quando houver percentual confirmado.
+            rateio_fontes = calcular_rateio_por_fonte(
+                tc, contrapartida_financeira, total_repassado_obs, total_pago_para_rateio
+            )
 
         if eh_controle_externo:
             pendente_pagamento = (
@@ -704,6 +747,7 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
             "TOTAL PAGO (BASE DOCUMENTAL)": total_pago_documental,
             "TOTAL PAGO BASE EXTERNO": total_pago_base_externo,
             "TOTAL PAGO (CONSIDERADO)": total_pago_considerado,
+            "TOTAL CONTRAPARTIDA POTENCIAL EM DOCUMENTOS": float(pagamento_contrapartida_documental),
             **rateio_fontes,
             "TOTAL REAJUSTES EXTERNO": total_reajuste_medid,
             "TOTAL REAJUSTES PAGOS EXTERNO": total_pago_reajuste_externo,
@@ -1740,6 +1784,7 @@ indicadores = construir_indicadores(
     dados,
     resumo_externo=resumo_medicoes_externas,
     cadastro_externo=cadastro_externo,
+    resumo_triagem_contrapartida=resumo_triagem_contrapartida,
 )
 
 if erro_medicoes_externas:
