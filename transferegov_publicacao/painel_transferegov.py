@@ -2006,22 +2006,36 @@ with tab_geral:
         "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)": "Medição a pagar",
     }
     quadro.rename(columns=mapa_nomes, inplace=True)
+    # Os nomes abaixo são os rótulos efetivamente aplicados ao quadro após
+    # o rename. Manter os nomes alinhados é essencial: caso contrário,
+    # formatar_tabela não reconhece as colunas e os valores ficam sem R$.
     colunas_valores = [
-        "Repasse pactuado", "Contrapartida financeira pactuada",
-        "Valor empenhado", "Total desembolsado",
-        "Total medido", "Total glosado",
-        "Total pago apurado", "Pago estimado com repasse",
-        "Pago estimado com contrapartida", "Saldo estimado de repasse",
-        "Saldo estimado de contrapartida",
-        "Saldo de medição sem cobertura de repasse",
-        "Saldo de medição a pagar",
+        "Repasse pactuado",
+        "Contrapartida financeira",
+        "Empenhado",
+        "Repassado (OBs)",
+        "Medido",
+        "Glosas",
+        "Pago apurado",
+        "Pago com repasse",
+        "Pago com contrapartida",
+        "Saldo de repasse",
+        "Saldo de contrapartida",
+        "Medição sem cobertura",
+        "Medição a pagar",
     ]
+
+    # Preserva a indicação de ausência de apuração apenas nos quatro campos
+    # estimados de rateio; os demais valores seguem a regra monetária geral.
     for coluna in [
-        "Pago estimado com repasse", "Pago estimado com contrapartida",
-        "Saldo estimado de repasse", "Saldo estimado de contrapartida",
+        "Pago com repasse",
+        "Pago com contrapartida",
+        "Saldo de repasse",
+        "Saldo de contrapartida",
     ]:
         if coluna in quadro.columns:
             quadro[coluna] = quadro[coluna].apply(moeda_apuracao)
+
     mostrar_quadro_geral(quadro, colunas_valores)
 
     st.caption(
