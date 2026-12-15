@@ -2029,8 +2029,8 @@ with tab_geral:
         "TOTAL PAGO ESTIMADO COM CONTRAPARTIDA",
         "SALDO ESTIMADO DE REPASSE",
         "SALDO ESTIMADO DE CONTRAPARTIDA",
-        "PENDENTE DE REPASSE (MEDIDO - OBs)",
         "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)",
+        "PENDENTE DE REPASSE (MEDIDO - OBs)",
     ]
     colunas_quadro = [c for c in colunas_quadro if c in indicadores.columns]
     quadro = indicadores[colunas_quadro].copy()
@@ -2049,8 +2049,8 @@ with tab_geral:
         "TOTAL PAGO ESTIMADO COM CONTRAPARTIDA": "Pago com contrapartida",
         "SALDO ESTIMADO DE REPASSE": "Saldo de repasse",
         "SALDO ESTIMADO DE CONTRAPARTIDA": "Saldo de contrapartida",
-        "PENDENTE DE REPASSE (MEDIDO - OBs)": "Medição sem cobertura",
         "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)": "Medição a pagar",
+        "PENDENTE DE REPASSE (MEDIDO - OBs)": "Repasse necessário",
     }
     quadro.rename(columns=mapa_nomes, inplace=True)
     # Os nomes abaixo são os rótulos efetivamente aplicados ao quadro após
@@ -2068,8 +2068,8 @@ with tab_geral:
         "Pago com contrapartida",
         "Saldo de repasse",
         "Saldo de contrapartida",
-        "Medição sem cobertura",
         "Medição a pagar",
+        "Repasse necessário",
     ]
 
     # Filtros operacionais do quadro geral. As colunas monetárias permanecem
@@ -2198,8 +2198,8 @@ with tab_individual:
         ("TOTAL PAGO ESTIMADO COM CONTRAPARTIDA", "Pago estimado com contrapartida"),
         ("SALDO ESTIMADO DE REPASSE", "Saldo estimado de repasse"),
         ("SALDO ESTIMADO DE CONTRAPARTIDA", "Saldo estimado de contrapartida"),
-        ("PENDENTE DE REPASSE (MEDIDO - OBs)", "Saldo de medição sem cobertura de repasse"),
-        ("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)", "Saldo de medição a pagar"),
+        ("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)", "Medição a pagar"),
+        ("PENDENTE DE REPASSE (MEDIDO - OBs)", "Repasse necessário"),
     ]
     for inicio in range(0, len(cards), 3):
         colunas_cards = st.columns(3)
@@ -2369,21 +2369,21 @@ with tab_individual:
                 {"Indicador": "Pago estimado com contrapartida", "Valor": moeda_apuracao(indicador.get("TOTAL PAGO ESTIMADO COM CONTRAPARTIDA"))},
                 {"Indicador": "Saldo estimado de repasse", "Valor": moeda_apuracao(indicador.get("SALDO ESTIMADO DE REPASSE"))},
                 {"Indicador": "Saldo estimado de contrapartida", "Valor": moeda_apuracao(indicador.get("SALDO ESTIMADO DE CONTRAPARTIDA"))},
-                {"Indicador": "Saldo de medição sem cobertura de repasse", "Valor": moeda(indicador.get("PENDENTE DE REPASSE (MEDIDO - OBs)"))},
-                {"Indicador": "Saldo de medição a pagar", "Valor": moeda(indicador.get("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"))},
+                {"Indicador": "Repasse necessário", "Valor": moeda(indicador.get("PENDENTE DE REPASSE (MEDIDO - OBs)"))},
+                {"Indicador": "Medição a pagar", "Valor": moeda(indicador.get("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"))},
             ])
         else:
             quadro_obra = pd.DataFrame([
                 {"Indicador": "Valor total do acompanhamento", "Valor": moeda(indicador.get("VALOR TOTAL DA OBRA"))},
                 {"Indicador": "Total medido — acumulado final dos CTEFs", "Valor": moeda(indicador.get("TOTAL MEDIDO"))},
                 {"Indicador": "Execução física", "Valor": percentual(indicador.get("EXECUÇÃO FÍSICA (%)"))},
-                {"Indicador": "Saldo de medição sem cobertura de repasse", "Valor": moeda(indicador.get("PENDENTE DE REPASSE (MEDIDO - OBs)"))},
+                {"Indicador": "Repasse necessário", "Valor": moeda(indicador.get("PENDENTE DE REPASSE (MEDIDO - OBs)"))},
                 {"Indicador": "Pago / liquidado — documentos", "Valor": moeda(indicador.get("TOTAL PAGO (CONSIDERADO)"))},
                 {"Indicador": "Pago estimado com repasse", "Valor": moeda_apuracao(indicador.get("TOTAL PAGO ESTIMADO COM REPASSE"))},
                 {"Indicador": "Pago estimado com contrapartida", "Valor": moeda_apuracao(indicador.get("TOTAL PAGO ESTIMADO COM CONTRAPARTIDA"))},
                 {"Indicador": "Saldo estimado de repasse", "Valor": moeda_apuracao(indicador.get("SALDO ESTIMADO DE REPASSE"))},
                 {"Indicador": "Saldo estimado de contrapartida", "Valor": moeda_apuracao(indicador.get("SALDO ESTIMADO DE CONTRAPARTIDA"))},
-                {"Indicador": "Saldo de medição a pagar", "Valor": moeda(indicador.get("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"))},
+                {"Indicador": "Medição a pagar", "Valor": moeda(indicador.get("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)"))},
             ])
         st.dataframe(quadro_obra, use_container_width=True, hide_index=True)
 
