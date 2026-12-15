@@ -33,6 +33,16 @@ PERCENTUAIS_CONTRAPARTIDA_POR_TC = {
     "969543": 0.15,  # Recife — Casa da Mulher Brasileira
     "974759": None,  # Fernando de Noronha — sem percentual fixo definido
 }
+
+# Percentual da contrapartida usado exclusivamente para estimar a parcela
+# das medições pendentes que deve ser coberta pelo repasse. A regra informada
+# para esta apuração é 1,00% de contrapartida (99,00% de repasse), com exceção
+# de 0,15% (99,85% de repasse). Não altera o rateio dos pagamentos já realizados.
+PERCENTUAIS_CONTRAPARTIDA_PARA_COBERTURA_POR_TC = {
+    "969543": 0.15,  # Recife — Casa da Mulher Brasileira
+    "974759": None,  # Fernando de Noronha — percentual não definido
+}
+PERCENTUAL_CONTRAPARTIDA_PADRAO_PARA_COBERTURA = 1.0
 try:
     FUSO_HORARIO_PAINEL = ZoneInfo("America/Recife")
 except Exception:
@@ -172,6 +182,23 @@ def percentual_preciso(valor):
     if pd.isna(n):
         return "Não definido"
     return f"{n:.2f}%".replace(".", ",")
+
+
+def percentual_contrapartida_para_cobertura(tc, contrapartida_financeira):
+    """Retorna a taxa da contrapartida usada na projeção da cobertura futura.
+
+    A regra padrão é 1,00%; o TC 969543 usa 0,15%. Um TC explicitamente
+    configurado como None permanece sem estimativa para evitar suposição.
+    """
+    contra = numero(contrapartida_financeira)
+    if pd.isna(contra):
+        return float("nan")
+    if contra <= 0.005:
+        return 0.0
+    percentual_configurado = PERCENTUAIS_CONTRAPARTIDA_PARA_COBERTURA_POR_TC.get(
+        str(tc), PERCENTUAL_CONTRAPARTIDA_PADRAO_PARA_COBERTURA
+    )
+    return float("nan") if percentual_configurado is None else float(percentual_configurado)
 
 
 def calcular_rateio_por_fonte(tc, contrapartida_financeira, total_repassado_obs, total_pago):
@@ -775,6 +802,41 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
         # de repasse ou pagamento não é apresentado como pendência.
         if pd.notna(pendente_pagamento):
             pendente_pagamento = max(0.0, float(pendente_pagamento))
+
+        # Para contratos comuns, a necessidade de novo repasse parte do valor
+        # efetivamente pendente de pagamento. Aplica-se a participação do repasse
+        # (99% para contrapartida de 1%; 99,85% para contrapartida de 0,15%) e
+        # desconta-se eventual saldo de repasse ainda disponível.
+        # Em controle externo, preserva-se a apuração específica da medição-base:
+        # as OBs destinadas a reajustes não podem ser confundidas com cobertura
+        # das medições-base, e as glosas já são abatidas no cálculo original.
+        if not eh_controle_externo:
+            percentual_contra_cobertura = percentual_contrapartida_para_cobertura(
+                tc, contrapartida_financeira
+            )
+            saldo_repasse_disponivel = numero(
+                rateio_fontes.get("SALDO ESTIMADO DE REPASSE")
+            )
+            if (
+                pd.notna(pendente_pagamento)
+                and pd.notna(percentual_contra_cobertura)
+                and pd.notna(saldo_repasse_disponivel)
+            ):
+                percentual_repasse_cobertura = max(
+                    0.0, 100.0 - float(percentual_contra_cobertura)
+                )
+                necessidade_repasse_bruta = (
+                    float(pendente_pagamento) * percentual_repasse_cobertura / 100.0
+                )
+                pendente_repassar = round(
+                    max(
+                        0.0,
+                        necessidade_repasse_bruta - max(0.0, float(saldo_repasse_disponivel)),
+                    ),
+                    2,
+                )
+            else:
+                pendente_repassar = float("nan")
 
         # Reajuste é uma parcela financeira e não representa avanço físico.
         # Por isso, a execução física usa somente o acumulado base da obra.
