@@ -23,12 +23,12 @@ COLUNA_TC = "Nº DO INSTRUMENTO"
 COLUNA_TIPO = "TIPO DE REGISTRO"
 
 CAMINHOS_PADRAO = [
-    PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos_teste.xlsx",
+    PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
     PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
     PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos_teste.xlsx",
-    PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
-    PASTA_APP / "consolidado_instrumentos_teste.xlsx",
+    PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos_teste.xlsx",
     PASTA_APP / "consolidado_instrumentos.xlsx",
+    PASTA_APP / "consolidado_instrumentos_teste.xlsx",
 ]
 
 CAMINHOS_MEDICOES_EXTERNAS = [
@@ -364,6 +364,8 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
         total_pago_base_externo = float("nan")
         total_pago_reajuste_externo = float("nan")
         reajuste_pendente_externo = float("nan")
+        total_glosado_externo = 0.0
+        total_devido_apos_glosas_externo = float("nan")
         pagamento_base_incompleto = False
         pagamento_reajuste_incompleto = False
         detalhe_pagamento_base = ""
@@ -379,6 +381,8 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
                 total_pago_base_externo = externo_tc.get("TOTAL PAGO BASE EXTERNO", float("nan"))
                 total_pago_reajuste_externo = externo_tc.get("TOTAL REAJUSTES PAGOS EXTERNO", float("nan"))
                 reajuste_pendente_externo = externo_tc.get("TOTAL REAJUSTES PENDENTES EXTERNO", float("nan"))
+                total_glosado_externo = externo_tc.get("TOTAL GLOSADO EXTERNO", 0.0)
+                total_devido_apos_glosas_externo = externo_tc.get("TOTAL DEVIDO APOS GLOSAS EXTERNO", float("nan"))
                 pagamento_base_incompleto = externo_tc.get("PAGAMENTO BASE INCOMPLETO", False)
                 pagamento_reajuste_incompleto = externo_tc.get("PAGAMENTO REAJUSTE INCOMPLETO", False)
                 detalhe_pagamento_base = externo_tc.get("DETALHE PAGAMENTO BASE", "")
@@ -427,11 +431,17 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
         total_pago_considerado = (
             total_pago_base_externo if eh_controle_externo else total_pago_documental
         )
-        pendente_pagamento = (
-            total_medido - total_pago_considerado
-            if pd.notna(total_medido) and pd.notna(total_pago_considerado)
-            else float("nan")
-        )
+        if eh_controle_externo:
+            pendente_pagamento = (
+                externo_tc.get("PENDENTE PAGAMENTO BASE APOS GLOSAS EXTERNO", float("nan"))
+                if externo_tc else float("nan")
+            )
+        else:
+            pendente_pagamento = (
+                total_medido - total_pago_considerado
+                if pd.notna(total_medido) and pd.notna(total_pago_considerado)
+                else float("nan")
+            )
 
         # Reajuste é uma parcela financeira e não representa avanço físico.
         # Por isso, a execução física usa somente o acumulado base da obra.
@@ -468,6 +478,8 @@ def construir_indicadores(instrumentos, operacionais, resumo_externo=None, cadas
             "DIFERENÇA OBs X GERCOMP": diferenca_gercomp,
             "TOTAL MEDIDO BASE": total_medido_base,
             "TOTAL MEDIDO": total_medido,
+            "TOTAL GLOSADO": total_glosado_externo,
+            "VALOR DEVIDO APÓS GLOSAS": total_devido_apos_glosas_externo,
             "ORIGEM DAS MEDIÇÕES": origem_medicao,
             "SUBMETAS EXTERNAS CONSIDERADAS": quantidade_submetas_externas,
             "PENDENTE DE REPASSE (MEDIDO - OBs)": pendente_repassar,
@@ -626,6 +638,10 @@ def preparar_medicoes_externas(planilhas):
         "PAGAMENTO PARCIAL (R$)", "PAGAMENTO PARCIAL",
         "VALOR PAGO PARCIALMENTE (R$)"
     ])
+    glosa_col = coluna_existente(medicoes, [
+        "GLOSAS (R$)", "GLOSA (R$)", "VALOR GLOSADO (R$)",
+        "VALOR DAS GLOSAS (R$)", "GLOSAS"
+    ])
     status_medicao_col = coluna_existente(medicoes, [
         "SITUAÇÃO DA MEDIÇÃO", "STATUS DA MEDIÇÃO", "SITUACAO MEDICAO"
     ])
@@ -669,6 +685,10 @@ def preparar_medicoes_externas(planilhas):
         reajuste_incompleto = []
         pagamento_base_incompleto = []
         pago_base = 0.0
+        total_glosado = (
+            float(grupo[glosa_col].apply(numero).fillna(0).sum())
+            if glosa_col else 0.0
+        )
         detalhes_pagos_base = []
         detalhes_pagos_reajuste = []
         detalhes_pendentes_reajuste = []
@@ -681,15 +701,25 @@ def preparar_medicoes_externas(planilhas):
                 numero(linha.get(pagamento_parcial_col))
                 if pagamento_parcial_col else float("nan")
             )
+            glosa_linha = (
+                numero(linha.get(glosa_col)) if glosa_col else 0.0
+            )
+            if pd.isna(glosa_linha):
+                glosa_linha = 0.0
+            devido_linha = (
+                max(float(valor_periodo) - float(glosa_linha), 0.0)
+                if pd.notna(valor_periodo) else float("nan")
+            )
             pago_base_linha = float("nan")
             conf_base = "OK"
 
             if pd.isna(valor_periodo) or valor_periodo == 0:
                 pago_base_linha = 0.0
             elif status_base == "pago":
-                pago_base_linha = float(valor_periodo)
+                # A glosa é descontada do valor da medição e não é considerada paga.
+                pago_base_linha = devido_linha
             elif "parcial" in status_base:
-                if pd.notna(parcial_base) and 0 <= parcial_base <= valor_periodo:
+                if pd.notna(parcial_base) and 0 <= parcial_base <= devido_linha:
                     pago_base_linha = float(parcial_base)
                 else:
                     pagamento_base_incompleto.append(indice)
@@ -748,6 +778,8 @@ def preparar_medicoes_externas(planilhas):
                 total_reajustes_pendente += float(pendente_reajuste_linha)
                 detalhes_pendentes_reajuste.append(pendente_reajuste_linha)
 
+            medicoes.at[indice, "GLOSA CONSIDERADA (R$)"] = glosa_linha
+            medicoes.at[indice, "VALOR DEVIDO APÓS GLOSA (R$)"] = devido_linha
             medicoes.at[indice, "PAGO DA MEDIÇÃO CALCULADO (R$)"] = pago_base_linha
             medicoes.at[indice, "PAGO DO REAJUSTE CALCULADO (R$)"] = pago_reajuste_linha
             medicoes.at[indice, "REAJUSTE PENDENTE CALCULADO (R$)"] = pendente_reajuste_linha
@@ -756,10 +788,19 @@ def preparar_medicoes_externas(planilhas):
 
         pagamento_base_incompleto_bool = bool(pagamento_base_incompleto)
         pagamento_reajuste_incompleto_bool = bool(reajuste_incompleto)
+        total_devido_apos_glosas = max(total_medido_base - total_glosado, 0.0) if pd.notna(total_medido_base) else float("nan")
+        pendente_pagamento_base = (
+            float("nan") if pagamento_base_incompleto_bool
+            else max(total_devido_apos_glosas - pago_base, 0.0)
+            if pd.notna(total_devido_apos_glosas) else float("nan")
+        )
 
         totais[tc] = {
             "TOTAL MEDIDO BASE EXTERNO": total_medido_base,
             "TOTAL MEDIDO EXTERNO": total_medido_base,
+            "TOTAL GLOSADO EXTERNO": total_glosado,
+            "TOTAL DEVIDO APOS GLOSAS EXTERNO": total_devido_apos_glosas,
+            "PENDENTE PAGAMENTO BASE APOS GLOSAS EXTERNO": pendente_pagamento_base,
             "TOTAL REAJUSTES EXTERNO": total_reajustes,
             "TOTAL REAJUSTES PAGOS EXTERNO": (
                 float("nan") if pagamento_reajuste_incompleto_bool else total_reajustes_pago
@@ -1072,6 +1113,7 @@ with tab_geral:
         "TOTAL EMPENHADO",
         "TOTAL REPASSADO (SOMA DAS OBs)",
         "TOTAL MEDIDO",
+        "TOTAL GLOSADO",
         "TOTAL PAGO (CONSIDERADO)",
         "PENDENTE DE REPASSE (MEDIDO - OBs)",
         "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)",
@@ -1086,6 +1128,7 @@ with tab_geral:
         "TOTAL EMPENHADO": "Empenhado",
         "TOTAL REPASSADO (SOMA DAS OBs)": "Total repassado (soma das OBs)",
         "TOTAL MEDIDO": "Total medido — sem reajustes",
+        "TOTAL GLOSADO": "Total glosado — controle externo",
         "TOTAL PAGO (CONSIDERADO)": "Pago — medições-base / documentos",
         "PENDENTE DE REPASSE (MEDIDO - OBs)": "Pendente de repasse (medido − OBs)",
         "PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)": "Pendente de pagamento (conforme origem do pago)",
@@ -1093,7 +1136,8 @@ with tab_geral:
     quadro.rename(columns=mapa_nomes, inplace=True)
     colunas_valores = [
         "Empenhado", "Total repassado (soma das OBs)",
-        "Total medido — sem reajustes", "Pago — medições-base / documentos",
+        "Total medido — sem reajustes", "Total glosado — controle externo",
+        "Pago — medições-base / documentos",
         "Pendente de repasse (medido − OBs)",
         "Pendente de pagamento (conforme origem do pago)",
     ]
@@ -1155,11 +1199,12 @@ with tab_individual:
         ("TOTAL EMPENHADO", "Empenhado"),
         ("TOTAL REPASSADO (SOMA DAS OBs)", "Total repassado — soma das OBs"),
         ("TOTAL MEDIDO", "Total medido — sem reajustes"),
+        ("TOTAL GLOSADO", "Total glosado"),
         ("TOTAL PAGO (CONSIDERADO)", "Pago — medição-base / documentos"),
         ("PENDENTE DE REPASSE (MEDIDO - OBs)", "Pendente de repasse"),
         ("PENDENTE DE PAGAMENTO (MEDIDO - DOCUMENTOS)", "Pendente de pagamento — medição-base"),
     ]
-    for inicio in (0, 3):
+    for inicio in range(0, len(cards), 3):
         colunas_cards = st.columns(3)
         for coluna, (campo, rotulo) in zip(colunas_cards, cards[inicio:inicio + 3]):
             coluna.metric(rotulo, moeda(indicador.get(campo)))
@@ -1277,7 +1322,9 @@ with tab_individual:
         if chave(ficha.get("STATUS MEDIÇÕES", "")) == "controle externo":
             quadro_obra = pd.DataFrame([
                 {"Indicador": "Valor total contratado / referência", "Valor": moeda(indicador.get("VALOR TOTAL DA OBRA"))},
-                {"Indicador": "Total medido — último acumulado da medição-base", "Valor": moeda(indicador.get("TOTAL MEDIDO BASE"))},
+                {"Indicador": "Total medido — último acumulado da medição-base (bruto)", "Valor": moeda(indicador.get("TOTAL MEDIDO BASE"))},
+                {"Indicador": "Total glosado nas medições", "Valor": moeda(indicador.get("TOTAL GLOSADO"))},
+                {"Indicador": "Valor devido após glosas", "Valor": moeda(indicador.get("VALOR DEVIDO APÓS GLOSAS"))},
                 {"Indicador": "Execução física — sem reajustes", "Valor": percentual(indicador.get("EXECUÇÃO FÍSICA (%)"))},
                 {"Indicador": "Total pago das medições-base", "Valor": moeda(indicador.get("TOTAL PAGO BASE EXTERNO"))},
                 {"Indicador": "Pendente de repasse — medição-base", "Valor": moeda(indicador.get("PENDENTE DE REPASSE (MEDIDO - OBs)"))},
@@ -1302,14 +1349,15 @@ with tab_individual:
                     COLUNA_TC, "MUNICÍPIO (AUTOMÁTICO)", "CTEF / CONTRATO",
                     "LOTE", "SUBMETA / OBJETO", "NÚMERO DA MEDIÇÃO",
                     "PERÍODO DA MEDIÇÃO", "VALOR MEDIDO NO PERÍODO (R$)",
-                    "VALOR MEDIDO ACUMULADO VALIDADO (R$)", "PAGAMENTO PARCIAL",
+                    "VALOR MEDIDO ACUMULADO VALIDADO (R$)", "GLOSAS (R$)",
+                    "VALOR DEVIDO APÓS GLOSA (R$)", "PAGAMENTO PARCIAL",
                     "SITUAÇÃO DA MEDIÇÃO", "MEDIÇÃO REAJUSTE", "SITUAÇÃO REAJUSTE",
                     "PAGAMENTO PARCIAL DO REAJUSTE (R$)",
                     "CONSIDERADA NO TOTAL ACUMULADO",
                     "PAGO DA MEDIÇÃO CALCULADO (R$)",
                     "PAGO DO REAJUSTE CALCULADO (R$)",
                     "REAJUSTE PENDENTE CALCULADO (R$)",
-                    "CONFERÊNCIA DO PAGAMENTO",
+                    "CONFERÊNCIA DO PAGAMENTO BASE",
                 ] if c in med_ext_tc.columns]
                 cols_val_ext = [
                     c for c in cols_ext_med
@@ -1318,9 +1366,9 @@ with tab_individual:
                 mostrar_tabela(med_ext_tc[cols_ext_med], cols_val_ext, 440)
                 st.caption(
                     "O painel soma somente o último acumulado de cada combinação "
-                    "de CTEF, lote e submeta. Se a planilha tiver a coluna "
-                    "'MEDIÇÃO VIGENTE?', ela será respeitada; se não tiver, "
-                    "será considerado o maior número de medição de cada grupo."
+                    "de CTEF, lote e submeta. As glosas são somadas nas linhas das "
+                    "medições correspondentes e abatidas do valor devido e da pendência "
+                    "de pagamento. A execução física continua considerando o valor medido bruto."
                 )
             else:
                 st.warning(
