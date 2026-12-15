@@ -54,6 +54,9 @@ CAMINHOS_MEDICOES_EXTERNAS = [
     PASTA_PROJETO / "03_RESULTADOS" / "medicoes_externas.xlsx",
     PASTA_APP / "03_RESULTADOS" / "medicoes_externas.xlsx",
     PASTA_APP / "medicoes_externas.xlsx",
+    PASTA_PROJETO / "03_RESULTADOS" / "medicoes_externas.csv",
+    PASTA_APP / "03_RESULTADOS" / "medicoes_externas.csv",
+    PASTA_APP / "medicoes_externas.csv",
 ]
 
 st.set_page_config(
@@ -255,12 +258,54 @@ def carregar_planilhas(conteudo):
 
 
 @st.cache_data(show_spinner=False)
-def carregar_planilhas_externas(conteudo):
+def carregar_planilhas_externas(conteudo, nome_arquivo=""):
     """
-    Lê abas da planilha externa procurando o cabeçalho real.
-    A planilha editada possui título nas linhas iniciais e cabeçalho na linha 4.
-    O detector também aceita arquivos cujo cabeçalho esteja na primeira linha.
+    Carrega medições externas em dois formatos:
+    - XLSX: abas MEDICOES_EXTERNAS e, opcionalmente, CADASTRO_CONVENIOS;
+    - CSV: exportação direta do quadro de medições do TransfereGov, com cabeçalho
+      na primeira linha. O CSV é convertido para a mesma estrutura lógica da aba
+      MEDICOES_EXTERNAS, sem alterar os valores originais.
     """
+    nome = str(nome_arquivo or "").lower().strip()
+
+    if nome.endswith(".csv"):
+        erros = []
+        medicoes_csv = None
+        for encoding in ("utf-8-sig", "cp1252", "latin1"):
+            try:
+                candidato = pd.read_csv(
+                    io.BytesIO(conteudo),
+                    sep=None,
+                    engine="python",
+                    dtype=object,
+                    encoding=encoding,
+                )
+                candidato.columns = [str(c).replace("\ufeff", "").strip() for c in candidato.columns]
+                if len(candidato.columns) < 2:
+                    raise ValueError("O CSV foi lido com menos de duas colunas.")
+                medicoes_csv = candidato.dropna(how="all").reset_index(drop=True)
+                break
+            except Exception as erro:
+                erros.append(f"{encoding}: {erro}")
+
+        if medicoes_csv is None:
+            raise ValueError(
+                "Não foi possível interpretar o CSV de medições. " + " | ".join(erros)
+            )
+
+        aliases_tc = {
+            chave(COLUNA_TC), chave("TC_REF"), chave("Nº TC"), chave("INSTRUMENTO")
+        }
+        if not any(chave(c) in aliases_tc for c in medicoes_csv.columns):
+            raise ValueError(
+                "O CSV não contém a coluna do número do instrumento (Nº DO INSTRUMENTO/TC_REF)."
+            )
+        medicoes_csv = padronizar_colunas_medicao_externa(medicoes_csv)
+        return {
+            "MEDICOES_EXTERNAS": medicoes_csv,
+            "CADASTRO_CONVENIOS": pd.DataFrame(),
+        }
+
     arquivo = pd.ExcelFile(io.BytesIO(conteudo), engine="openpyxl")
     resultado = {}
 
@@ -286,7 +331,6 @@ def carregar_planilhas_externas(conteudo):
                 break
 
         if linha_cabecalho is None:
-            # Fornece o arquivo ao validador para que retorne mensagem de coluna ausente.
             resultado[nome_aba] = pd.DataFrame()
             continue
 
@@ -297,6 +341,8 @@ def carregar_planilhas_externas(conteudo):
         df = bruto.iloc[linha_cabecalho + 1:].copy()
         df.columns = cabecalhos
         df = df.dropna(how="all").reset_index(drop=True)
+        if nome_aba == "MEDICOES_EXTERNAS":
+            df = padronizar_colunas_medicao_externa(df)
         resultado[nome_aba] = df
 
     return resultado
@@ -703,6 +749,120 @@ def coluna_existente(df, opcoes):
     return None
 
 
+def padronizar_colunas_medicao_externa(df):
+    """Unifica cabeçalhos equivalentes de XLSX de controle e CSV do TransfereGov."""
+    if df is None or df.empty:
+        return pd.DataFrame() if df is None else df.copy()
+
+    resultado = df.copy()
+    resultado.columns = [str(c).replace("\ufeff", "").strip() for c in resultado.columns]
+
+    aliases = {
+        COLUNA_TC: [COLUNA_TC, "TC_REF", "Nº TC", "INSTRUMENTO"],
+        "VALOR MEDIDO NO PERÍODO (R$)": [
+            "VALOR MEDIDO NO PERÍODO (R$)",
+            "EMPRESA - PERÍODO (R$)",
+            "VALOR DA MEDIÇÃO (R$)",
+        ],
+        "VALOR MEDIDO ACUMULADO VALIDADO (R$)": [
+            "VALOR MEDIDO ACUMULADO VALIDADO (R$)",
+            "EMPRESA - ACUMULADO (R$)",
+            "VALOR ACUMULADO MEDIDO (R$)",
+            "VALOR MEDIDO ACUMULADO (R$)",
+            "ACUMULADO MEDIDO (R$)",
+        ],
+    }
+
+    for canonica, opcoes in aliases.items():
+        colunas = []
+        for opcao in opcoes:
+            encontrada = coluna_existente(resultado, [opcao])
+            if encontrada and encontrada not in colunas:
+                colunas.append(encontrada)
+        if not colunas:
+            continue
+
+        combinado = resultado[colunas[0]].copy()
+        for coluna in colunas[1:]:
+            vazio = combinado.isna() | combinado.astype(str).str.strip().eq("")
+            combinado = combinado.where(~vazio, resultado[coluna])
+        resultado[canonica] = combinado
+
+    return resultado
+
+
+
+def preparar_medicoes_para_triagem(dados, instrumentos, medicoes_externas):
+    """
+    Monta uma base única para a triagem de contrapartida:
+    - instrumentos com STATUS MEDIÇÕES = controle externo: MEDICOES_EXTERNAS;
+    - demais instrumentos: registros MEDIÇÃO extraídos do TransfereGov.
+
+    A seleção é feita por TC, sem misturar fontes para o mesmo instrumento.
+    """
+    partes = []
+
+    # Medições nativas extraídas pelo robô.
+    if dados is not None and not dados.empty and COLUNA_TIPO in dados.columns:
+        internas = dados[dados[COLUNA_TIPO].map(chave).eq(chave("MEDIÇÃO"))].copy()
+        if not internas.empty:
+            internas = padronizar_colunas_medicao_externa(internas)
+            if COLUNA_TC in internas.columns:
+                partes.append(internas)
+
+    # Medições externas já tratadas pelo painel.
+    externas = (
+        padronizar_colunas_medicao_externa(medicoes_externas)
+        if medicoes_externas is not None and not medicoes_externas.empty
+        else pd.DataFrame()
+    )
+
+    if COLUNA_TC not in instrumentos.columns:
+        return pd.DataFrame()
+
+    status_por_tc = {}
+    for _, linha in instrumentos.iterrows():
+        tc = texto(linha.get(COLUNA_TC))
+        status_por_tc[tc] = chave(linha.get("STATUS MEDIÇÕES", ""))
+
+    tcs_externos = {
+        tc for tc, status in status_por_tc.items()
+        if status == "controle externo"
+    }
+
+    selecionadas = []
+
+    # Registros internos somente para TCs que NÃO usam controle externo.
+    if partes:
+        internas = pd.concat(partes, ignore_index=True, sort=False)
+        internas[COLUNA_TC] = (
+            internas[COLUNA_TC].astype("string")
+            .str.replace(r"\.0$", "", regex=True).str.strip()
+        )
+        internas = internas[~internas[COLUNA_TC].isin(tcs_externos)].copy()
+        if not internas.empty:
+            selecionadas.append(internas)
+
+    # Registros externos somente para TCs explicitamente marcados como controle externo.
+    if not externas.empty and COLUNA_TC in externas.columns and tcs_externos:
+        externas[COLUNA_TC] = (
+            externas[COLUNA_TC].astype("string")
+            .str.replace(r"\.0$", "", regex=True).str.strip()
+        )
+        externas = externas[externas[COLUNA_TC].isin(tcs_externos)].copy()
+        if not externas.empty:
+            selecionadas.append(externas)
+
+    if not selecionadas:
+        return pd.DataFrame()
+
+    combinado = pd.concat(selecionadas, ignore_index=True, sort=False)
+    combinado[COLUNA_TC] = (
+        combinado[COLUNA_TC].astype("string")
+        .str.replace(r"\.0$", "", regex=True).str.strip()
+    )
+    return combinado
+
 
 def classificar_documentos_contrapartida(dados, instrumentos, medicoes_externas, limite=10000.0):
     """Identifica documentos que podem representar pagamento de contrapartida.
@@ -731,7 +891,7 @@ def classificar_documentos_contrapartida(dados, instrumentos, medicoes_externas,
     resultado[col_valor_potencial] = float("nan")
 
     resumo = {}
-    if resultado.empty or instrumentos.empty or medicoes_externas.empty:
+    if resultado.empty or instrumentos.empty:
         return resultado, resumo
 
     if COLUNA_TC not in instrumentos.columns or COLUNA_TC not in resultado.columns:
@@ -805,9 +965,22 @@ def classificar_documentos_contrapartida(dados, instrumentos, medicoes_externas,
 
         medicoes_tc = filtrar_tc(medicoes_externas, tc)
         if medicoes_tc.empty:
+            tcs_disponiveis = sorted(
+                medicoes_externas[COLUNA_TC].dropna().astype(str).str.strip().unique().tolist()
+            ) if COLUNA_TC in medicoes_externas.columns else []
+            detalhe_fontes = (
+                " Instrumentos encontrados nos arquivos carregados: "
+                + ", ".join(tcs_disponiveis[:12])
+                + ("…" if len(tcs_disponiveis) > 12 else ".")
+                if tcs_disponiveis else
+                " Nenhum número de instrumento foi identificado na fonte carregada."
+            )
             resumo[tc] = {
                 "STATUS": "NÃO PROCESSADA",
-                "MOTIVO": "Não há medições externas vinculadas ao instrumento.",
+                "MOTIVO": (
+                    "Não foram localizadas medições válidas na fonte correspondente ao instrumento."
+                    + detalhe_fontes
+                ),
                 "TOTAL POTENCIAL": 0.0,
                 "QUANTIDADE POTENCIAL": 0,
             }
@@ -1418,12 +1591,22 @@ with st.sidebar:
     arquivo_upload = st.file_uploader(
         "Consolidado do robô (.xlsx)", type=["xlsx"], key="upload_consolidado"
     )
-    arquivo_upload_medicoes = st.file_uploader(
-        "Medições externas (.xlsx)", type=["xlsx"], key="upload_medicoes_externas"
+    arquivos_upload_medicoes = st.file_uploader(
+        "Medições externas (.xlsx ou .csv)",
+        type=["xlsx", "csv"],
+        accept_multiple_files=True,
+        key="upload_medicoes_externas",
+        help=(
+            "Aceita a planilha de controle externo (.xlsx) e exportações do quadro "
+            "de medições do TransfereGov (.csv). Você pode carregar vários arquivos "
+            "para cobrir instrumentos diferentes."
+        ),
     )
     st.caption(
-        "O painel lê o consolidado automático e, separadamente, a planilha de "
-        "medições externas. Os arquivos originais não são modificados."
+        "O painel lê o consolidado automático e, separadamente, os arquivos de "
+        "medições externas. Para a triagem de contrapartida, carregue também o CSV "
+        "de medições de cada instrumento que deseja analisar. Os arquivos originais "
+        "não são modificados."
     )
 
     caminho_encontrado = next((p for p in CAMINHOS_PADRAO if p.exists()), None)
@@ -1441,15 +1624,16 @@ with st.sidebar:
         bytes_excel = None
         nome_fonte = ""
 
-    if arquivo_upload_medicoes is not None:
-        bytes_medicoes_externas = arquivo_upload_medicoes.getvalue()
-        nome_fonte_medicoes = arquivo_upload_medicoes.name
+    fontes_medicoes_externas = []
+    if arquivos_upload_medicoes:
+        fontes_medicoes_externas = [
+            (arquivo.getvalue(), arquivo.name) for arquivo in arquivos_upload_medicoes
+        ]
     elif caminho_medicoes_externas:
-        bytes_medicoes_externas = caminho_medicoes_externas.read_bytes()
-        nome_fonte_medicoes = str(caminho_medicoes_externas)
-    else:
-        bytes_medicoes_externas = None
-        nome_fonte_medicoes = ""
+        fontes_medicoes_externas = [
+            (caminho_medicoes_externas.read_bytes(), caminho_medicoes_externas.name)
+        ]
+    nome_fonte_medicoes = ", ".join(nome for _, nome in fontes_medicoes_externas)
 
     if st.button("Atualizar leitura das planilhas", use_container_width=True):
         st.cache_data.clear()
@@ -1482,25 +1666,73 @@ resumo_medicoes_externas = {}
 cadastro_externo = {}
 erro_medicoes_externas = ""
 
-if bytes_medicoes_externas is not None:
-    try:
-        planilhas_externas = carregar_planilhas_externas(bytes_medicoes_externas)
-        (
-            medicoes_externas,
-            cadastro_medicoes_externas,
-            resumo_medicoes_externas,
-            cadastro_externo,
-        ) = preparar_medicoes_externas(planilhas_externas)
-    except Exception as erro:
-        erro_medicoes_externas = str(erro)
-        medicoes_externas = pd.DataFrame()
-        resumo_medicoes_externas = {}
-        cadastro_externo = {}
+fontes_medicoes_carregadas = []
+if fontes_medicoes_externas:
+    quadros_medicoes = []
+    quadros_cadastro = []
+    erros_fontes_medicoes = []
+
+    for conteudo_fonte, nome_fonte in fontes_medicoes_externas:
+        try:
+            planilhas_fonte = carregar_planilhas_externas(conteudo_fonte, nome_fonte)
+            quadro_fonte = planilhas_fonte.get("MEDICOES_EXTERNAS", pd.DataFrame())
+            cadastro_fonte = planilhas_fonte.get("CADASTRO_CONVENIOS", pd.DataFrame())
+            if not quadro_fonte.empty:
+                quadros_medicoes.append(quadro_fonte)
+                fontes_medicoes_carregadas.append(nome_fonte)
+            if not cadastro_fonte.empty:
+                quadros_cadastro.append(cadastro_fonte)
+            if quadro_fonte.empty:
+                erros_fontes_medicoes.append(
+                    f"{nome_fonte}: não contém registros na aba/quadro de medições."
+                )
+        except Exception as erro:
+            erros_fontes_medicoes.append(f"{nome_fonte}: {erro}")
+
+    if quadros_medicoes:
+        # Junta instrumentos de arquivos diferentes. Duplicatas exatamente iguais
+        # são removidas; registros diferentes permanecem para auditoria.
+        medicoes_agregadas = pd.concat(
+            quadros_medicoes, ignore_index=True, sort=False
+        )
+        medicoes_agregadas = padronizar_colunas_medicao_externa(medicoes_agregadas)
+        planilhas_externas_agregadas = {
+            "MEDICOES_EXTERNAS": medicoes_agregadas.drop_duplicates().reset_index(drop=True),
+            "CADASTRO_CONVENIOS": (
+                pd.concat(quadros_cadastro, ignore_index=True, sort=False)
+                .drop_duplicates()
+                .reset_index(drop=True)
+                if quadros_cadastro else pd.DataFrame()
+            ),
+        }
+        try:
+            (
+                medicoes_externas,
+                cadastro_medicoes_externas,
+                resumo_medicoes_externas,
+                cadastro_externo,
+            ) = preparar_medicoes_externas(planilhas_externas_agregadas)
+        except Exception as erro:
+            erros_fontes_medicoes.append(f"Falha na consolidação das medições: {erro}")
+            medicoes_externas = pd.DataFrame()
+            resumo_medicoes_externas = {}
+            cadastro_externo = {}
+
+    if erros_fontes_medicoes:
+        erro_medicoes_externas = " | ".join(erros_fontes_medicoes)
+    if not quadros_medicoes and not erro_medicoes_externas:
+        erro_medicoes_externas = (
+            "Nenhum dos arquivos carregados apresentou linhas válidas de medições externas."
+        )
 
 # Triagem de possíveis pagamentos de contrapartida: somente instrumentos com
-# contrapartida financeira pactuada positiva e dados externos de medição válidos.
-dados, resumo_triagem_contrapartida = classificar_documentos_contrapartida(
+# contrapartida financeira pactuada positiva. A fonte de medição é selecionada
+# por TC: TransfereGov para contratos comuns e planilha externa para controle externo.
+medicoes_para_triagem = preparar_medicoes_para_triagem(
     dados, instrumentos, medicoes_externas
+)
+dados, resumo_triagem_contrapartida = classificar_documentos_contrapartida(
+    dados, instrumentos, medicoes_para_triagem
 )
 
 indicadores = construir_indicadores(
@@ -1511,11 +1743,19 @@ indicadores = construir_indicadores(
 )
 
 if erro_medicoes_externas:
-    st.warning(
-        "Não foi possível ler a planilha de medições externas. "
-        f"Os convênios de controle externo continuarão sem total medido: {erro_medicoes_externas}"
-    )
-elif bytes_medicoes_externas is None and (
+    if fontes_medicoes_carregadas:
+        st.warning(
+            "Alguns arquivos de medições externas não puderam ser carregados. "
+            "As demais fontes válidas foram mantidas. "
+            f"Fontes carregadas: {', '.join(fontes_medicoes_carregadas)}. "
+            f"Detalhes: {erro_medicoes_externas}"
+        )
+    else:
+        st.warning(
+            "Não foi possível carregar os arquivos de medições externas. "
+            f"Detalhes: {erro_medicoes_externas}"
+        )
+elif not fontes_medicoes_externas and (
     instrumentos.get("STATUS MEDIÇÕES", pd.Series(dtype=object))
     .fillna("").astype(str).map(chave).eq("controle externo").any()
 ):
@@ -1559,7 +1799,15 @@ with st.sidebar:
     st.caption(f"Formato identificado: {formato}")
     st.caption(f"Convênios carregados: {instrumentos[COLUNA_TC].nunique()}")
     if nome_fonte_medicoes:
-        st.caption(f"Fonte de medições externas: {Path(nome_fonte_medicoes).name}")
+        st.caption(f"Fontes de medições externas: {nome_fonte_medicoes}")
+        if not medicoes_externas.empty and COLUNA_TC in medicoes_externas.columns:
+            tcs_medicoes = sorted(
+                medicoes_externas[COLUNA_TC].dropna().astype(str).str.strip().unique().tolist()
+            )
+            st.caption(
+                f"Instrumentos com medições carregadas: {len(tcs_medicoes)} "
+                f"({', '.join(tcs_medicoes[:12])}{'…' if len(tcs_medicoes) > 12 else ''})"
+            )
     else:
         st.caption("Fonte de medições externas: não localizada")
     quantidade_externa = sum(
@@ -2011,7 +2259,7 @@ with tab_individual:
             )
         elif not triagem_contra:
             st.info(
-                "Triagem de contrapartida não executada: não há dados externos de medição "
+                "Triagem de contrapartida não executada: não há dados de medição "
                 "suficientes para realizar a comparação."
             )
         else:
