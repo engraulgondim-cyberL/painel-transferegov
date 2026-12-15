@@ -2252,8 +2252,7 @@ with tab_geral:
     with st.expander("Gestão de disponibilidade para pagamento", expanded=False):
         st.caption(
             "Identifica obras com medições pendentes e saldo estimado de repasse disponível. "
-            "Verde: o saldo cobre integralmente a parcela de repasse das pendências. "
-            "Amarelo: o saldo permite pagamento parcial."
+            "A análise é feita individualmente para cada Termo de Compromisso (TC)."
         )
 
         oportunidades_pagamento = construir_oportunidades_pagamento(indicadores)
@@ -2265,19 +2264,25 @@ with tab_geral:
         else:
             quantidade_integral = int(oportunidades_pagamento["SITUAÇÃO"].eq("INTEGRAL").sum())
             quantidade_parcial = int(oportunidades_pagamento["SITUAÇÃO"].eq("PARCIAL").sum())
-            # A capacidade é calculada individualmente por TC. A soma abaixo é
-            # apenas um indicador consolidado de capacidade estimada, não um saldo
-            # compartilhado ou passível de transferência entre instrumentos.
-            total_capacidade_individual = float(
-                oportunidades_pagamento["CAPACIDADE ESTIMADA DE PAGAMENTO"].sum()
-            )
 
-            metrica1, metrica2, metrica3 = st.columns(3)
+            metrica1, metrica2 = st.columns(2)
             metrica1.metric("Obras com cobertura integral", quantidade_integral)
             metrica2.metric("Obras com cobertura parcial", quantidade_parcial)
-            metrica3.metric(
-                "Capacidade estimada de pagamento",
-                moeda(total_capacidade_individual),
+
+            st.markdown(
+                """
+                <div style="display:flex; flex-wrap:wrap; gap:12px; margin:8px 0 12px 0;">
+                    <div style="display:flex; align-items:center; gap:8px; padding:8px 12px; border:1px solid #86c99a; border-radius:6px; background:#dcfce7; color:#14532d;">
+                        <span style="display:inline-block; width:13px; height:13px; border-radius:3px; background:#22c55e;"></span>
+                        <strong>VERDE — O saldo de repasse cobre integralmente a parcela necessária para quitar as medições pendentes.</strong>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:8px; padding:8px 12px; border:1px solid #e6c65c; border-radius:6px; background:#fef3c7; color:#78350f;">
+                        <span style="display:inline-block; width:13px; height:13px; border-radius:3px; background:#eab308;"></span>
+                        <strong>AMARELO — O saldo de repasse cobre apenas parcialmente a parcela necessária para quitar as medições pendentes.</strong>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
             )
 
             st.dataframe(
@@ -2288,14 +2293,13 @@ with tab_geral:
                 key="quadro_oportunidades_pagamento",
             )
             st.caption(
-                "A disponibilidade é apurada isoladamente para cada TC: o saldo de um instrumento "
-                "não pode ser utilizado para pagar medições de outro. A coluna 'Saldo de repasse disponível' "
-                "apresenta o valor individual de cada convênio. O indicador 'Capacidade estimada de pagamento' é somente a soma aritmética das capacidades individuais, "
-                "não representa um saldo comum nem permite remanejamento entre instrumentos. "
-                "A capacidade considera 100% de repasse quando não há contrapartida financeira, "
-                "99% para contrapartida de 1% e 99,85% para contrapartida de 0,15%. A classificação "
-                "não confirma disponibilidade de contrapartida nem substitui a conferência do saldo "
-                "bancário e dos documentos de cada medição."
+                "O saldo de repasse é exclusivo de cada TC e não pode ser utilizado para pagar medições de outro instrumento. "
+                "A coluna 'Saldo de repasse disponível' apresenta o saldo individual de cada convênio. "
+                "A classificação considera 100% de repasse quando não há contrapartida financeira, "
+                "99% para contrapartida de 1% e 99,85% para contrapartida de 0,15%. "
+                "Nos convênios com contrapartida, a cor representa a cobertura da parcela de repasse; "
+                "não confirma a disponibilidade da contrapartida. A avaliação não substitui a conferência "
+                "do saldo bancário e dos documentos de cada medição."
             )
 
     with st.expander("Conferências e qualidade da extração"):
