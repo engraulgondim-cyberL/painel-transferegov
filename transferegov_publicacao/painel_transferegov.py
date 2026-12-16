@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 import io
 import itertools
 import re
+import subprocess
+import hashlib
 import textwrap
 import unicodedata
 
@@ -2699,6 +2701,342 @@ def obter_primeiro_registro(df, tc):
     return linhas.iloc[0] if not linhas.empty else pd.Series(dtype=object)
 
 
+def obter_versao_anterior_git(caminho_atual):
+    """Recupera a versão imediatamente anterior do Excel pelo histórico Git.
+
+    Usa o histórico do próprio arquivo, não o commit anterior do repositório,
+    pois podem existir commits que alteram apenas o código do painel.
+    Retorna (bytes_anteriores, hash_commit) ou (None, None).
+    """
+    if not caminho_atual:
+        return None, None
+    try:
+        raiz_resultado = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(PASTA_APP), capture_output=True, text=True, timeout=8,
+            check=True,
+        )
+        raiz = Path(raiz_resultado.stdout.strip()).resolve()
+        caminho = Path(caminho_atual).resolve()
+        caminho_relativo = caminho.relative_to(raiz).as_posix()
+
+        historico = subprocess.run(
+            ["git", "log", "--follow", "--format=%H", "-n", "2", "--", caminho_relativo],
+            cwd=str(raiz), capture_output=True, text=True, timeout=12,
+            check=True,
+        )
+        commits = [linha.strip() for linha in historico.stdout.splitlines() if linha.strip()]
+        if len(commits) < 2:
+            return None, None
+
+        commit_anterior = commits[1]
+        arquivo_anterior = subprocess.run(
+            ["git", "show", f"{commit_anterior}:{caminho_relativo}"],
+            cwd=str(raiz), capture_output=True, timeout=20, check=True,
+        )
+        if not arquivo_anterior.stdout:
+            return None, None
+        return arquivo_anterior.stdout, commit_anterior
+    except Exception:
+        # Streamlit Cloud pode não disponibilizar o diretório .git no runtime.
+        return None, None
+
+
+def _valor_evolucao(valor):
+    """Converte valores do Excel para comparação estável entre versões."""
+    if valor is None:
+        return ""
+    try:
+        ausente = pd.isna(valor)
+        if isinstance(ausente, bool) and ausente:
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if isinstance(valor, (int, float)) and not isinstance(valor, bool):
+        try:
+            numero_valor = float(valor)
+            if numero_valor.is_integer():
+                return str(int(numero_valor))
+            return format(numero_valor, ".12g")
+        except (TypeError, ValueError, OverflowError):
+            pass
+    if hasattr(valor, "isoformat"):
+        try:
+            return valor.isoformat(sep=" ")
+        except TypeError:
+            try:
+                return valor.isoformat()
+            except Exception:
+                pass
+    return texto(valor)
+
+
+def _chave_registro_evolucao(registro):
+    """Monta uma identidade estável por tipo de registro e instrumento."""
+    tc = _valor_evolucao(registro.get(COLUNA_TC))
+    tipo = chave(registro.get(COLUNA_TIPO)) or "instrumento"
+    tipo_exibicao = texto(registro.get(COLUNA_TIPO)) or "INSTRUMENTO"
+
+    identificadores = {
+        "empenho": ["NÚMERO DA NOTA DE EMPENHO"],
+        "ob": ["NÚMERO DA OB"],
+        "medicao": [
+            "CTEF / CONTRATO", "LOTE", "SUBMETA / OBJETO", "NÚMERO DA MEDIÇÃO"
+        ],
+        "submeta": ["CTEF / CONTRATO", "LOTE", "SUBMETA / OBJETO"],
+        "acompanhamento": ["CTEF / CONTRATO", "LOTE", "SUBMETA / OBJETO"],
+        "documento de liquidacao": ["ID DOCUMENTO DE LIQUIDAÇÃO"],
+    }
+    colunas = identificadores.get(tipo, [])
+    valores = tuple(_valor_evolucao(registro.get(coluna)) for coluna in colunas)
+
+    if colunas and all(valores):
+        identidade = valores
+    elif tipo == "empenho":
+        identidade = tuple(
+            _valor_evolucao(registro.get(coluna))
+            for coluna in ["DATA DO EMPENHO", "VALOR DO EMPENHO", "VALOR DO EMPENHO NO SIAFI"]
+        )
+    elif tipo == "ob":
+        identidade = tuple(
+            _valor_evolucao(registro.get(coluna))
+            for coluna in ["DATA DE EMISSÃO DA OB", "VALOR DA OB", "SITUAÇÃO DA OB"]
+        )
+    elif tipo == "medicao":
+        identidade = tuple(
+            _valor_evolucao(registro.get(coluna))
+            for coluna in ["CTEF / CONTRATO", "LOTE", "SUBMETA / OBJETO", "PERÍODO DA MEDIÇÃO"]
+        )
+    elif tipo == "documento de liquidacao":
+        identidade = tuple(
+            _valor_evolucao(registro.get(coluna))
+            for coluna in ["NÚMERO DO DOCUMENTO", "TIPO DO DOCUMENTO", "DATA DE EMISSÃO DO DOCUMENTO"]
+        )
+    elif tipo in {"instrumento", "controle de extracao"}:
+        # Chave única por TC; os demais campos podem mudar entre extrações.
+        identidade = (tipo,)
+    else:
+        identidade = tuple(valores)
+
+    if not any(identidade):
+        # Último recurso para linhas sem identificador: a própria composição
+        # dos campos evita fundir registros distintos sem inventar uma chave.
+        identidade = tuple(
+            (str(coluna), valor)
+            for coluna, valor in sorted(registro.items())
+            if valor not in (None, "") and coluna not in {COLUNA_TC, COLUNA_TIPO}
+        )
+    return (tc, tipo, tuple(identidade)), tipo_exibicao
+
+
+def _identificador_exibicao_evolucao(registro, tipo):
+    mapa = {
+        "EMPENHO": ["NÚMERO DA NOTA DE EMPENHO"],
+        "OB": ["NÚMERO DA OB", "SITUAÇÃO DA OB"],
+        "MEDIÇÃO": ["CTEF / CONTRATO", "NÚMERO DA MEDIÇÃO", "SUBMETA / OBJETO"],
+        "SUBMETA": ["CTEF / CONTRATO", "LOTE", "SUBMETA / OBJETO"],
+        "ACOMPANHAMENTO": ["CTEF / CONTRATO", "LOTE", "SUBMETA / OBJETO"],
+        "DOCUMENTO DE LIQUIDAÇÃO": ["ID DOCUMENTO DE LIQUIDAÇÃO", "NÚMERO DO DOCUMENTO"],
+        "INSTRUMENTO": [COLUNA_TC],
+    }
+    campos = mapa.get(str(tipo).upper(), [COLUNA_TC])
+    partes = [f"{campo}: {_valor_evolucao(registro.get(campo))}" for campo in campos if _valor_evolucao(registro.get(campo))]
+    return " | ".join(partes) or "Identificador não informado"
+
+
+def _mapear_registros_evolucao(df, tipo_padrao="INSTRUMENTO"):
+    """Mapeia linhas por chave de negócio e preserva duplicidades legítimas."""
+    if df is None or df.empty or COLUNA_TC not in df.columns:
+        return {}
+    base = df.copy()
+    if COLUNA_TIPO not in base.columns:
+        base[COLUNA_TIPO] = tipo_padrao
+
+    grupos = {}
+    tipos = {}
+    for _, linha in base.iterrows():
+        registro = {str(coluna): _valor_evolucao(valor) for coluna, valor in linha.items()}
+        chave_registro, tipo_exibicao = _chave_registro_evolucao(registro)
+        grupos.setdefault(chave_registro, []).append(registro)
+        tipos[chave_registro] = tipo_exibicao
+
+    resultado = {}
+    for chave_registro, registros in grupos.items():
+        # A ordenação torna o pareamento determinístico quando o Excel contém
+        # mais de uma linha com a mesma identidade de negócio.
+        registros_ordenados = sorted(
+            registros,
+            key=lambda item: tuple(sorted(item.items())),
+        )
+        for indice, registro in enumerate(registros_ordenados):
+            resultado[(chave_registro, indice)] = {
+                "registro": registro,
+                "tipo": tipos[chave_registro],
+            }
+    return resultado
+
+
+def _comparar_tabela_evolucao(df_atual, df_anterior, nome_tabela):
+    tipo_padrao = (
+        "CONTROLE DE EXTRAÇÃO"
+        if nome_tabela == "CONTROLE DE EXTRAÇÃO"
+        else "INSTRUMENTO"
+    )
+    atual = _mapear_registros_evolucao(df_atual, tipo_padrao)
+    anterior = _mapear_registros_evolucao(df_anterior, tipo_padrao)
+    chaves_atual = set(atual)
+    chaves_anterior = set(anterior)
+    adicionados = chaves_atual - chaves_anterior
+    removidos = chaves_anterior - chaves_atual
+    detalhes = []
+    registros_alterados = set()
+
+    def incluir(acao, item, campo, valor_anterior="", valor_atual=""):
+        registro = item["registro"]
+        tipo = item["tipo"]
+        tc = registro.get(COLUNA_TC, "")
+        identificador = _identificador_exibicao_evolucao(registro, tipo)
+        detalhes.append({
+            "ORIGEM": nome_tabela,
+            "ALTERAÇÃO": acao,
+            "TC": tc,
+            "TIPO": tipo,
+            "REGISTRO": identificador,
+            "CAMPO": campo,
+            "VERSÃO ANTERIOR": valor_anterior,
+            "VERSÃO ATUAL": valor_atual,
+        })
+
+    for chave_item in adicionados:
+        item = atual[chave_item]
+        incluir("NOVO REGISTRO", item, "Registro", "", "Registro incluído")
+
+    for chave_item in removidos:
+        item = anterior[chave_item]
+        incluir("REGISTRO REMOVIDO", item, "Registro", "Registro existente", "")
+
+    colunas = sorted(
+        set().union(*(item["registro"].keys() for item in atual.values()))
+        | set().union(*(item["registro"].keys() for item in anterior.values()))
+    ) if atual or anterior else []
+
+    for chave_item in chaves_atual & chaves_anterior:
+        item_atual = atual[chave_item]
+        item_anterior = anterior[chave_item]
+        registro_atual = item_atual["registro"]
+        registro_anterior = item_anterior["registro"]
+        mudou = False
+        for coluna in colunas:
+            if coluna in {COLUNA_TC, COLUNA_TIPO}:
+                continue
+            valor_anterior = registro_anterior.get(coluna, "")
+            valor_atual = registro_atual.get(coluna, "")
+            if valor_anterior != valor_atual:
+                mudou = True
+                incluir("CAMPO ALTERADO", item_atual, coluna, valor_anterior, valor_atual)
+        if mudou:
+            registro = registro_atual
+            tipo = item_atual["tipo"]
+            registros_alterados.add((
+                registro.get(COLUNA_TC, ""), tipo,
+                _identificador_exibicao_evolucao(registro, tipo),
+            ))
+
+    return {
+        "atual": atual,
+        "anterior": anterior,
+        "adicionados": adicionados,
+        "removidos": removidos,
+        "alterados": registros_alterados,
+        "detalhes": detalhes,
+    }
+
+
+def comparar_planilhas_evolucao(planilhas_atuais, planilhas_anteriores):
+    """Compara os registros operacionais e o controle de extração de dois XLSX."""
+    def obter_operacionais(planilhas):
+        if "DADOS OPERACIONAIS" in planilhas:
+            return planilhas["DADOS OPERACIONAIS"]
+        if "CONSOLIDADO" in planilhas:
+            return planilhas["CONSOLIDADO"]
+        return next(iter(planilhas.values())) if planilhas else pd.DataFrame()
+
+    operacionais = _comparar_tabela_evolucao(
+        obter_operacionais(planilhas_atuais),
+        obter_operacionais(planilhas_anteriores),
+        "DADOS OPERACIONAIS",
+    )
+    controle = _comparar_tabela_evolucao(
+        planilhas_atuais.get("CONTROLE DE EXTRAÇÃO", pd.DataFrame()),
+        planilhas_anteriores.get("CONTROLE DE EXTRAÇÃO", pd.DataFrame()),
+        "CONTROLE DE EXTRAÇÃO",
+    )
+
+    atuais_tc = {
+        _valor_evolucao(valor)
+        for valor in obter_operacionais(planilhas_atuais).get(COLUNA_TC, pd.Series(dtype=object)).tolist()
+        if _valor_evolucao(valor)
+    }
+    anteriores_tc = {
+        _valor_evolucao(valor)
+        for valor in obter_operacionais(planilhas_anteriores).get(COLUNA_TC, pd.Series(dtype=object)).tolist()
+        if _valor_evolucao(valor)
+    }
+
+    detalhes = operacionais["detalhes"] + controle["detalhes"]
+    if detalhes:
+        detalhes_df = pd.DataFrame(detalhes).drop_duplicates().reset_index(drop=True)
+        detalhes_df = detalhes_df.sort_values(
+            ["TC", "ORIGEM", "ALTERAÇÃO", "TIPO", "REGISTRO", "CAMPO"],
+            kind="stable",
+        ).reset_index(drop=True)
+    else:
+        detalhes_df = pd.DataFrame(columns=[
+            "ORIGEM", "ALTERAÇÃO", "TC", "TIPO", "REGISTRO", "CAMPO",
+            "VERSÃO ANTERIOR", "VERSÃO ATUAL",
+        ])
+
+    por_tipo = {}
+    for acao, conjunto in (
+        ("NOVOS", operacionais["adicionados"]),
+        ("REMOVIDOS", operacionais["removidos"]),
+    ):
+        for chave_item, _indice in conjunto:
+            tipo = operacionais["atual"].get((chave_item, _indice), operacionais["anterior"].get((chave_item, _indice), {})).get("tipo", "OUTROS")
+            por_tipo.setdefault(tipo, {"TIPO": tipo, "NOVOS": 0, "ALTERADOS": 0, "REMOVIDOS": 0})[acao] += 1
+    for _tc, tipo, _identificador in operacionais["alterados"]:
+        por_tipo.setdefault(tipo, {"TIPO": tipo, "NOVOS": 0, "ALTERADOS": 0, "REMOVIDOS": 0})["ALTERADOS"] += 1
+
+    # Inclui as mudanças do controle por instrumento sem misturá-las à contagem
+    # de empenhos, OBs, medições ou documentos operacionais.
+    controle_alterado_tcs = {
+        detalhe.get("TC") for detalhe in controle["detalhes"]
+        if detalhe.get("ALTERAÇÃO") == "CAMPO ALTERADO"
+    }
+    alterados_tcs = {
+        tc for tc, _tipo, _identificador in operacionais["alterados"]
+    } | controle_alterado_tcs
+    # Inclusão/remoção de empenho, OB, medição ou documento também representa
+    # evolução do instrumento, desde que ele exista nas duas versões.
+    for conjunto in (operacionais["adicionados"], operacionais["removidos"]):
+        for chave_item, _indice in conjunto:
+            tc_item = chave_item[0]
+            if tc_item in atuais_tc and tc_item in anteriores_tc:
+                alterados_tcs.add(tc_item)
+
+    return {
+        "novos_instrumentos": len(atuais_tc - anteriores_tc),
+        "instrumentos_removidos": len(anteriores_tc - atuais_tc),
+        "instrumentos_atualizados": len(alterados_tcs),
+        "registros_novos": len(operacionais["adicionados"]),
+        "registros_alterados": len(operacionais["alterados"]),
+        "registros_removidos": len(operacionais["removidos"]),
+        "detalhes": detalhes_df,
+        "por_tipo": pd.DataFrame(list(por_tipo.values())),
+        "sem_alteracoes": detalhes_df.empty,
+    }
+
+
 # =============================================================================
 # CARREGAMENTO DO EXCEL
 # =============================================================================
@@ -2771,6 +3109,53 @@ try:
 except Exception as erro:
     st.error(f"Não foi possível ler a planilha: {erro}")
     st.stop()
+
+# Compara o arquivo atual com a revisão anterior do próprio Excel no GitHub.
+# Se o runtime não disponibilizar o histórico Git, usa a última leitura guardada
+# na sessão atual do Streamlit como alternativa.
+_hash_consolidado_atual = hashlib.sha256(bytes_excel).hexdigest()
+_bytes_consolidado_anterior = None
+_origem_versao_anterior = ""
+_commit_versao_anterior = None
+
+if arquivo_upload is None and caminho_encontrado is not None:
+    (
+        _bytes_consolidado_anterior,
+        _commit_versao_anterior,
+    ) = obter_versao_anterior_git(caminho_encontrado)
+    if _bytes_consolidado_anterior:
+        _origem_versao_anterior = (
+            "Histórico Git — commit " + str(_commit_versao_anterior)[:8]
+        )
+
+if not _bytes_consolidado_anterior:
+    _referencia_sessao = st.session_state.get("_referencia_evolucao_consolidado")
+    if (
+        isinstance(_referencia_sessao, dict)
+        and _referencia_sessao.get("hash") != _hash_consolidado_atual
+        and _referencia_sessao.get("bytes")
+    ):
+        _bytes_consolidado_anterior = _referencia_sessao["bytes"]
+        _origem_versao_anterior = "Última versão carregada nesta sessão"
+
+_evolucao_consolidado = None
+_erro_evolucao_consolidado = ""
+if _bytes_consolidado_anterior:
+    try:
+        _planilhas_anteriores = carregar_planilhas(_bytes_consolidado_anterior)
+        _evolucao_consolidado = comparar_planilhas_evolucao(
+            planilhas, _planilhas_anteriores
+        )
+    except Exception as erro:
+        _erro_evolucao_consolidado = str(erro)
+
+# Guarda uma referência para que a próxima atualização possa ser comparada,
+# inclusive quando o ambiente de hospedagem não expuser o histórico Git.
+st.session_state["_referencia_evolucao_consolidado"] = {
+    "hash": _hash_consolidado_atual,
+    "bytes": bytes_excel,
+    "nome": nome_fonte,
+}
 
 if instrumentos.empty:
     st.warning("A planilha não contém instrumentos para exibição.")
@@ -2916,6 +3301,65 @@ with st.sidebar:
     st.caption(f"Localização da fonte: {nome_fonte}")
     st.caption(f"Formato identificado: {formato}")
     st.caption(f"Convênios carregados: {instrumentos[COLUNA_TC].nunique()}")
+
+    st.divider()
+    st.subheader("Evolução dos dados")
+    if _evolucao_consolidado is not None:
+        st.caption(f"Comparação com: {_origem_versao_anterior}")
+        st.caption(
+            "Data registrada na versão anterior: "
+            f"{data_modificacao_excel(_bytes_consolidado_anterior)}"
+        )
+        st.write(
+            f"**{_evolucao_consolidado['novos_instrumentos']}** novo(s) convênio(s)"
+        )
+        st.write(
+            f"**{_evolucao_consolidado['instrumentos_removidos']}** convênio(s) removido(s)"
+        )
+        st.write(
+            f"**{_evolucao_consolidado['instrumentos_atualizados']}** convênio(s) com alteração"
+        )
+        st.divider()
+        st.caption("Registros operacionais")
+        st.write(f"Novos: **{_evolucao_consolidado['registros_novos']}**")
+        st.write(f"Alterados: **{_evolucao_consolidado['registros_alterados']}**")
+        st.write(f"Removidos: **{_evolucao_consolidado['registros_removidos']}**")
+
+        if not _evolucao_consolidado["por_tipo"].empty:
+            with st.expander("Resumo por tipo de registro"):
+                st.dataframe(
+                    _evolucao_consolidado["por_tipo"],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+        _detalhes_evolucao = _evolucao_consolidado["detalhes"]
+        if _evolucao_consolidado["sem_alteracoes"]:
+            st.success("Nenhuma diferença em relação à versão anterior.")
+        else:
+            st.caption(
+                f"Alterações identificadas: {len(_detalhes_evolucao)} ocorrência(s)."
+            )
+            with st.expander("Ver alterações detalhadas", expanded=False):
+                st.dataframe(
+                    _detalhes_evolucao.head(150),
+                    use_container_width=True,
+                    hide_index=True,
+                    height=350,
+                )
+                if len(_detalhes_evolucao) > 150:
+                    st.caption(
+                        "Exibindo as 150 primeiras ocorrências. "
+                        f"Total identificado: {len(_detalhes_evolucao)}."
+                    )
+    elif _erro_evolucao_consolidado:
+        st.warning(f"Não foi possível comparar as versões: {_erro_evolucao_consolidado}")
+    else:
+        st.info(
+            "Ainda não há uma versão anterior disponível para comparação. "
+            "Esta leitura será a referência para a próxima atualização."
+        )
+
     if nome_fonte_medicoes:
         st.caption(f"Fontes de medições externas: {nome_fonte_medicoes}")
         if not medicoes_externas.empty and COLUNA_TC in medicoes_externas.columns:
