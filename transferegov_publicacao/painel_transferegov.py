@@ -58,13 +58,13 @@ except Exception:
     FUSO_HORARIO_PAINEL = timezone(timedelta(hours=-3), name="America/Recife")
 
 CAMINHOS_PADRAO = [
-    # O robô atualiza primeiro o arquivo de teste; ele deve ter prioridade
-    # para que o painel online leia a extração mais recente durante a validação.
-    PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos_teste.xlsx",
-    PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos_teste.xlsx",
-    PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
+    # Fonte oficial única. No GitHub/Streamlit, mantenha o Excel em
+    # <raiz-do-repositorio>/03_RESULTADOS/consolidado_instrumentos.xlsx.
+    # O painel não procura arquivos com sufixo "_teste", para evitar que uma
+    # cópia antiga seja escolhida antes do consolidado oficial.
     PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
-    PASTA_APP / "consolidado_instrumentos_teste.xlsx",
+    PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos.xlsx",
+    PASTA_PROJETO / "consolidado_instrumentos.xlsx",
     PASTA_APP / "consolidado_instrumentos.xlsx",
 ]
 
@@ -2760,8 +2760,8 @@ if bytes_excel is None:
         "Nenhuma planilha foi localizada automaticamente. Carregue o consolidado no menu lateral."
     )
     st.info(
-        "Caminho esperado: pasta principal do projeto/03_RESULTADOS/"
-        "consolidado_instrumentos_teste.xlsx"
+        "Caminho esperado no repositório: 03_RESULTADOS/"
+        "consolidado_instrumentos.xlsx"
     )
     st.stop()
 
@@ -2913,6 +2913,7 @@ with cab_dir:
 
 with st.sidebar:
     st.caption(f"Fonte principal: {Path(nome_fonte).name}")
+    st.caption(f"Localização da fonte: {nome_fonte}")
     st.caption(f"Formato identificado: {formato}")
     st.caption(f"Convênios carregados: {instrumentos[COLUNA_TC].nunique()}")
     if nome_fonte_medicoes:
