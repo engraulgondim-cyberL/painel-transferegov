@@ -939,23 +939,23 @@ def construir_oportunidades_pagamento(indicadores):
         saldo_repasse = numero(linha.get("SALDO ESTIMADO DE REPASSE"))
         contrapartida = numero(linha.get("CONTRAPARTIDA FINANCEIRA PACTUADA"))
 
-        # Arredonda para centavos e ignora oportunidades inferiores ao limite
-        # mínimo gerencial de R$ 1.000,00, tanto para a medição pendente quanto
-        # para o saldo estimado de repasse disponível.
+        # Arredonda para centavos. O limite mínimo de R$ 1.000,00 continua
+        # aplicado à medição pendente. Para fins gerenciais, saldo inferior a
+        # R$ 1.000,00 é tratado como SEM RECURSO relevante para a obra; isso
+        # inclui valores residuais de centavos e saldos negativos.
         if not pd.isna(pendente):
             pendente = round(float(pendente), 2)
         if not pd.isna(saldo_repasse):
             saldo_repasse = round(float(saldo_repasse), 2)
 
-        # Só classifica oportunidades materialmente relevantes, com pelo menos
-        # R$ 1.000,00 de medição pendente e R$ 1.000,00 de saldo estimado de repasse.
         if (
             pd.isna(pendente)
             or pd.isna(saldo_repasse)
             or pendente < LIMITE_MINIMO_OPORTUNIDADE_PAGAMENTO
-            or saldo_repasse < LIMITE_MINIMO_OPORTUNIDADE_PAGAMENTO
         ):
             continue
+
+        sem_recurso = saldo_repasse < LIMITE_MINIMO_OPORTUNIDADE_PAGAMENTO
 
         percentual_contra = percentual_contrapartida_para_cobertura(tc, contrapartida)
         if pd.isna(percentual_contra):
@@ -972,11 +972,19 @@ def construir_oportunidades_pagamento(indicadores):
         capacidade_pagamento = min(float(pendente), saldo_disponivel / percentual_repasse)
         capacidade_pagamento = round(max(0.0, capacidade_pagamento), 2)
         cobertura = min(100.0, saldo_disponivel / repasse_necessario * 100.0)
-        situacao = "INTEGRAL" if saldo_disponivel + 0.01 >= repasse_necessario else "PARCIAL"
+        if sem_recurso:
+            situacao = "SEM RECURSO"
+            ordem_situacao = 0
+        elif saldo_disponivel + 0.01 >= repasse_necessario:
+            situacao = "INTEGRAL"
+            ordem_situacao = 1
+        else:
+            situacao = "PARCIAL"
+            ordem_situacao = 2
 
         linhas.append({
             "SITUAÇÃO": situacao,
-            "ORDEM SITUAÇÃO": 0 if situacao == "INTEGRAL" else 1,
+            "ORDEM SITUAÇÃO": ordem_situacao,
             "MUNICÍPIO": texto(linha.get("MUNICÍPIO", "")),
             COLUNA_TC: tc,
             "NOME": texto(linha.get("NOME", "")),
@@ -998,12 +1006,15 @@ def construir_oportunidades_pagamento(indicadores):
 
 
 def estilizar_oportunidades_pagamento(df):
-    """Aplica destaque verde para quitação integral e amarelo para parcial."""
+    """Aplica vermelho sem recurso, verde integral e amarelo parcial."""
     if df is None or df.empty:
         return df
 
     def cor_linha(linha):
-        if linha.get("SITUAÇÃO") == "INTEGRAL":
+        situacao = texto(linha.get("SITUAÇÃO")).upper()
+        if situacao == "SEM RECURSO":
+            estilo = "background-color: #fee2e2; color: #7f1d1d;"
+        elif situacao == "INTEGRAL":
             estilo = "background-color: #dcfce7; color: #14532d;"
         else:
             estilo = "background-color: #fef3c7; color: #78350f;"
@@ -1395,7 +1406,10 @@ def gerar_excel_quadro_formatado(
 
         for row_idx in range(header_row + 1, ws.max_row + 1):
             status = str(ws.cell(row_idx, col_status).value or "").upper() if col_status else ""
-            if status == "INTEGRAL":
+            if status == "SEM RECURSO":
+                fill = PatternFill("solid", fgColor="FEE2E2")
+                font_color = "7F1D1D"
+            elif status == "INTEGRAL":
                 fill = PatternFill("solid", fgColor="DCFCE7")
                 font_color = "14532D"
             elif status == "PARCIAL":
@@ -1593,7 +1607,10 @@ def gerar_pdf_quadro_formatado(
             paginas_comandos.append(comandos)
             iniciar_pagina(len(paginas_comandos) + 1)
         status = str(valores[0]).upper() if valores else ""
-        if tipo_quadro == "gestao" and status == "INTEGRAL":
+        if tipo_quadro == "gestao" and status == "SEM RECURSO":
+            cor_fundo = (1.0, 0.88, 0.88)
+            cor_texto = (0.50, 0.10, 0.10)
+        elif tipo_quadro == "gestao" and status == "INTEGRAL":
             cor_fundo = (0.86, 0.97, 0.89)
             cor_texto = (0.08, 0.32, 0.18)
         elif tipo_quadro == "gestao" and status == "PARCIAL":
@@ -1698,14 +1715,19 @@ def montar_linhas_pdf_quadro_geral(resumo_financeiro, gestao_pagamento, qualidad
 
     linhas.extend([
         ("2. GESTÃO DE DISPONIBILIDADE PARA PAGAMENTO", 13),
-        ("Verde = cobre integralmente a parcela de repasse necessária. Amarelo = cobre parcialmente.", 8.5),
+        ("Vermelho = medição pendente sem saldo de repasse. Verde = cobre integralmente. Amarelo = cobre parcialmente.", 8.5),
     ])
     if gestao_pagamento is None or gestao_pagamento.empty:
         linhas.append(("Nenhuma oportunidade de pagamento identificada para os filtros aplicados.", 9))
     else:
         for _, r in gestao_pagamento.iterrows():
             situacao = texto(r.get("SITUAÇÃO"))
-            legenda = "VERDE — COBERTURA INTEGRAL" if situacao == "INTEGRAL" else "AMARELO — COBERTURA PARCIAL"
+            if situacao == "SEM RECURSO":
+                legenda = "VERMELHO — SEM SALDO DE REPASSE"
+            elif situacao == "INTEGRAL":
+                legenda = "VERDE — COBERTURA INTEGRAL"
+            else:
+                legenda = "AMARELO — COBERTURA PARCIAL"
             linhas.append((
                 f"[{legenda}] {texto(r.get('MUNICÍPIO'))} — TC {texto(r.get(COLUNA_TC))} — {texto(r.get('NOME'))}",
                 9.5,
@@ -3125,20 +3147,26 @@ with tab_geral:
 
         if oportunidades_pagamento.empty:
             st.info(
-                "Não há, nos dados apurados, obras com medição pendente e saldo positivo "
-                "de repasse que possam ser classificadas para pagamento."
+                "Não há obras com medição pendente igual ou superior a R$ 1.000,00 "
+                "com situação de saldo de repasse classificável nos dados disponíveis."
             )
         else:
+            quantidade_sem_recurso = int(oportunidades_pagamento["SITUAÇÃO"].eq("SEM RECURSO").sum())
             quantidade_integral = int(oportunidades_pagamento["SITUAÇÃO"].eq("INTEGRAL").sum())
             quantidade_parcial = int(oportunidades_pagamento["SITUAÇÃO"].eq("PARCIAL").sum())
 
-            metrica1, metrica2 = st.columns(2)
-            metrica1.metric("Obras com cobertura integral", quantidade_integral)
-            metrica2.metric("Obras com cobertura parcial", quantidade_parcial)
+            metrica1, metrica2, metrica3 = st.columns(3)
+            metrica1.metric("Obras sem saldo de repasse", quantidade_sem_recurso)
+            metrica2.metric("Obras com cobertura integral", quantidade_integral)
+            metrica3.metric("Obras com cobertura parcial", quantidade_parcial)
 
             st.markdown(
                 """
                 <div style="display:flex; flex-wrap:wrap; gap:12px; margin:8px 0 12px 0;">
+                    <div style="display:flex; align-items:center; gap:8px; padding:8px 12px; border:1px solid #ef9a9a; border-radius:6px; background:#fee2e2; color:#7f1d1d;">
+                        <span style="display:inline-block; width:13px; height:13px; border-radius:3px; background:#dc2626;"></span>
+                        <strong>VERMELHO — Há medição pendente, mas não há saldo de repasse disponível.</strong>
+                    </div>
                     <div style="display:flex; align-items:center; gap:8px; padding:8px 12px; border:1px solid #86c99a; border-radius:6px; background:#dcfce7; color:#14532d;">
                         <span style="display:inline-block; width:13px; height:13px; border-radius:3px; background:#22c55e;"></span>
                         <strong>VERDE — O saldo de repasse cobre integralmente a parcela necessária para quitar as medições pendentes.</strong>
@@ -3162,6 +3190,7 @@ with tab_geral:
             st.caption(
                 "O saldo de repasse é exclusivo de cada TC e não pode ser utilizado para pagar medições de outro instrumento. "
                 "A coluna 'Saldo de repasse disponível' apresenta o saldo individual de cada convênio. "
+                "Linhas vermelhas indicam saldo de repasse inferior a R$ 1.000,00, considerado insuficiente para a obra. "
                 "A classificação considera 100% de repasse quando não há contrapartida financeira, "
                 "99% para contrapartida de 1% e 99,85% para contrapartida de 0,15%. "
                 "Nos convênios com contrapartida, a cor representa a cobertura da parcela de repasse; "
