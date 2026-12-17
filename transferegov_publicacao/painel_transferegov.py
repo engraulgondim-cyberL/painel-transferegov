@@ -3105,9 +3105,11 @@ def _chave_registro_evolucao(registro):
             for coluna in ["DATA DO EMPENHO", "VALOR DO EMPENHO", "VALOR DO EMPENHO NO SIAFI"]
         )
     elif tipo == "ob":
+        # A situação não integra a identidade: uma OB sem número pode mudar
+        # de "aguardando emissão" para emitida sem ser tratada como outro registro.
         identidade = tuple(
             _valor_evolucao(registro.get(coluna))
-            for coluna in ["DATA DE EMISSÃO DA OB", "VALOR DA OB", "SITUAÇÃO DA OB"]
+            for coluna in ["DATA DE EMISSÃO DA OB", "VALOR DA OB"]
         )
     elif tipo == "medicao":
         identidade = tuple(
@@ -3183,28 +3185,134 @@ def _mapear_registros_evolucao(df, tipo_padrao="INSTRUMENTO"):
     return resultado
 
 
-def _comparar_tabela_evolucao(df_atual, df_anterior, nome_tabela):
-    tipo_padrao = (
-        "CONTROLE DE EXTRAÇÃO"
-        if nome_tabela == "CONTROLE DE EXTRAÇÃO"
-        else "INSTRUMENTO"
-    )
-    atual = _mapear_registros_evolucao(df_atual, tipo_padrao)
-    anterior = _mapear_registros_evolucao(df_anterior, tipo_padrao)
+def _tipo_evolucao_relevante(tipo):
+    """Retorna o rótulo gerencial dos tipos que interessam ao acompanhamento."""
+    normalizado = chave(tipo)
+    mapa = {
+        "empenho": "EMPENHO",
+        "ob": "OB",
+        "medicao": "MEDIÇÃO",
+        "documento de liquidacao": "LIQUIDAÇÃO",
+    }
+    return mapa.get(normalizado)
+
+
+def _resumo_registro_evolucao(registro, tipo):
+    """Monta uma descrição curta com os dados principais do novo registro."""
+    tipo_normalizado = chave(tipo)
+    campos_por_tipo = {
+        "empenho": [
+            ("Nota de empenho", "NÚMERO DA NOTA DE EMPENHO"),
+            ("Data", "DATA DO EMPENHO"),
+            ("Valor", "VALOR DO EMPENHO"),
+        ],
+        "ob": [
+            ("OB", "NÚMERO DA OB"),
+            ("Data de emissão", "DATA DE EMISSÃO DA OB"),
+            ("Valor", "VALOR DA OB"),
+            ("Situação", "SITUAÇÃO DA OB"),
+        ],
+        "medicao": [
+            ("Medição", "NÚMERO DA MEDIÇÃO"),
+            ("Período", "PERÍODO DA MEDIÇÃO"),
+            ("Contrato", "CTEF / CONTRATO"),
+            ("Submeta", "SUBMETA / OBJETO"),
+            ("Situação", "SITUAÇÃO DA MEDIÇÃO"),
+            ("Valor do período", "CONVENENTE - PERÍODO (R$)"),
+        ],
+        "documento de liquidacao": [
+            ("Documento", "NÚMERO DO DOCUMENTO"),
+            ("Data", "DATA DE EMISSÃO DO DOCUMENTO"),
+            ("Tipo", "TIPO DO DOCUMENTO"),
+            ("Credor", "RAZÃO SOCIAL DO DOCUMENTO"),
+            ("Valor bruto", "VALOR BRUTO DO DOCUMENTO (R$)"),
+            ("Status", "STATUS DO DOCUMENTO"),
+        ],
+    }
+
+    partes = []
+    for rotulo, coluna in campos_por_tipo.get(tipo_normalizado, []):
+        valor = _valor_evolucao(registro.get(coluna))
+        if not valor:
+            continue
+        if "VALOR" in coluna or "(R$)" in coluna:
+            try:
+                valor_numerico = float(valor.replace(",", "."))
+                valor = "R$ " + f"{valor_numerico:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+            except (TypeError, ValueError):
+                pass
+        partes.append(f"{rotulo}: {valor}")
+    return " | ".join(partes) or "Registro incluído no TransfereGov."
+
+
+def _identificar_pendencia_evolucao(registro, tipo):
+    """Identifica pendência de negócio, sem considerar falhas de extração."""
+    tipo_normalizado = chave(tipo)
+
+    if tipo_normalizado == "ob":
+        campos = ["SITUAÇÃO DA OB"]
+        termos = ("aguardando", "processamento", "tramitacao", "emissao pendente", "pendente", "pendencia")
+    elif tipo_normalizado == "medicao":
+        campos = ["FASE / INTERPRETAÇÃO DA SITUAÇÃO", "SITUAÇÃO DA MEDIÇÃO"]
+        termos = ("pendente", "pendencia", "em analise", "analise")
+    elif tipo_normalizado == "documento de liquidacao":
+        campos = ["STATUS DO DOCUMENTO"]
+        termos = ("pendente", "pendencia")
+    else:
+        return None
+
+    for campo in campos:
+        valor = _valor_evolucao(registro.get(campo))
+        normalizado = chave(valor)
+        if valor and any(termo in normalizado for termo in termos):
+            return campo, valor
+    return None
+
+
+def comparar_planilhas_evolucao(planilhas_atuais, planilhas_anteriores):
+    """Compara somente novidades operacionais e novas pendências de negócio.
+
+    A aba CONTROLE DE EXTRAÇÃO é deliberadamente ignorada: datas, horários,
+    status de leitura, paginação e detalhes técnicos não são novidades gerenciais.
+    """
+    def obter_operacionais(planilhas):
+        if "DADOS OPERACIONAIS" in planilhas:
+            return planilhas["DADOS OPERACIONAIS"]
+        if "CONSOLIDADO" in planilhas:
+            return planilhas["CONSOLIDADO"]
+        return next(iter(planilhas.values())) if planilhas else pd.DataFrame()
+
+    df_atual = obter_operacionais(planilhas_atuais)
+    df_anterior = obter_operacionais(planilhas_anteriores)
+    atual_completo = _mapear_registros_evolucao(df_atual, "INSTRUMENTO")
+    anterior_completo = _mapear_registros_evolucao(df_anterior, "INSTRUMENTO")
+
+    # Mantém apenas empenhos, OBs, medições efetivas e documentos de liquidação.
+    atual = {
+        chave_item: item for chave_item, item in atual_completo.items()
+        if _tipo_evolucao_relevante(item.get("tipo"))
+    }
+    anterior = {
+        chave_item: item for chave_item, item in anterior_completo.items()
+        if _tipo_evolucao_relevante(item.get("tipo"))
+    }
+
     chaves_atual = set(atual)
     chaves_anterior = set(anterior)
     adicionados = chaves_atual - chaves_anterior
-    removidos = chaves_anterior - chaves_atual
+    compartilhados = chaves_atual & chaves_anterior
     detalhes = []
-    registros_alterados = set()
+    tcs_com_novidades = set()
+    contagem_novos = {}
+    pendencias_novas = 0
 
-    def incluir(acao, item, campo, valor_anterior="", valor_atual=""):
+    def incluir(acao, item, campo="", valor_anterior="", valor_atual=""):
         registro = item["registro"]
         tipo = item["tipo"]
         tc = registro.get(COLUNA_TC, "")
         identificador = _identificador_exibicao_evolucao(registro, tipo)
         detalhes.append({
-            "ORIGEM": nome_tabela,
+            "ORIGEM": "DADOS OPERACIONAIS",
             "ALTERAÇÃO": acao,
             "TC": tc,
             "TIPO": tipo,
@@ -3213,88 +3321,70 @@ def _comparar_tabela_evolucao(df_atual, df_anterior, nome_tabela):
             "VERSÃO ANTERIOR": valor_anterior,
             "VERSÃO ATUAL": valor_atual,
         })
+        if tc:
+            tcs_com_novidades.add(str(tc))
 
-    for chave_item in adicionados:
+    # Novos registros: quatro categorias operacionais, sem submetas genéricas
+    # nem linhas de acompanhamento técnico.
+    for chave_item in sorted(adicionados, key=lambda k: str(k)):
         item = atual[chave_item]
-        incluir("NOVO REGISTRO", item, "Registro", "", "Registro incluído")
+        rotulo_tipo = _tipo_evolucao_relevante(item["tipo"])
+        if not rotulo_tipo:
+            continue
+        acoes = {
+            "EMPENHO": "NOVO EMPENHO",
+            "OB": "NOVA OB",
+            "MEDIÇÃO": "NOVA MEDIÇÃO",
+            "LIQUIDAÇÃO": "NOVA LIQUIDAÇÃO",
+        }
+        registro = item["registro"]
+        incluir(
+            acoes[rotulo_tipo],
+            item,
+            "Dados do registro",
+            "",
+            _resumo_registro_evolucao(registro, item["tipo"]),
+        )
+        contagem_novos[rotulo_tipo] = contagem_novos.get(rotulo_tipo, 0) + 1
 
-    for chave_item in removidos:
-        item = anterior[chave_item]
-        incluir("REGISTRO REMOVIDO", item, "Registro", "Registro existente", "")
+        # Uma nova OB ou medição já pode nascer pendente. Registra também a
+        # pendência, para destacá-la no resumo gerencial sem perder a categoria.
+        pendencia_atual = _identificar_pendencia_evolucao(registro, item["tipo"])
+        if pendencia_atual:
+            campo, situacao = pendencia_atual
+            incluir("NOVA PENDÊNCIA", item, campo, "Registro novo", situacao)
+            pendencias_novas += 1
 
-    colunas = sorted(
-        set().union(*(item["registro"].keys() for item in atual.values()))
-        | set().union(*(item["registro"].keys() for item in anterior.values()))
-    ) if atual or anterior else []
-
-    for chave_item in chaves_atual & chaves_anterior:
+    # Em registros já existentes, ignora alterações cadastrais e metadados.
+    # Só registra a transição de uma situação normal para uma situação pendente.
+    for chave_item in sorted(compartilhados, key=lambda k: str(k)):
         item_atual = atual[chave_item]
         item_anterior = anterior[chave_item]
-        registro_atual = item_atual["registro"]
-        registro_anterior = item_anterior["registro"]
-        mudou = False
-        for coluna in colunas:
-            if coluna in {COLUNA_TC, COLUNA_TIPO}:
-                continue
-            valor_anterior = registro_anterior.get(coluna, "")
-            valor_atual = registro_atual.get(coluna, "")
-            if valor_anterior != valor_atual:
-                mudou = True
-                incluir("CAMPO ALTERADO", item_atual, coluna, valor_anterior, valor_atual)
-        if mudou:
-            registro = registro_atual
-            tipo = item_atual["tipo"]
-            registros_alterados.add((
-                registro.get(COLUNA_TC, ""), tipo,
-                _identificador_exibicao_evolucao(registro, tipo),
-            ))
+        pendencia_atual = _identificar_pendencia_evolucao(
+            item_atual["registro"], item_atual["tipo"]
+        )
+        if not pendencia_atual:
+            continue
+        pendencia_anterior = _identificar_pendencia_evolucao(
+            item_anterior["registro"], item_anterior["tipo"]
+        )
+        if pendencia_anterior:
+            continue
+        campo, situacao_atual = pendencia_atual
+        situacao_anterior = _valor_evolucao(item_anterior["registro"].get(campo))
+        incluir(
+            "NOVA PENDÊNCIA",
+            item_atual,
+            campo,
+            situacao_anterior or "Sem pendência identificada",
+            situacao_atual,
+        )
+        pendencias_novas += 1
 
-    return {
-        "atual": atual,
-        "anterior": anterior,
-        "adicionados": adicionados,
-        "removidos": removidos,
-        "alterados": registros_alterados,
-        "detalhes": detalhes,
-    }
-
-
-def comparar_planilhas_evolucao(planilhas_atuais, planilhas_anteriores):
-    """Compara os registros operacionais e o controle de extração de dois XLSX."""
-    def obter_operacionais(planilhas):
-        if "DADOS OPERACIONAIS" in planilhas:
-            return planilhas["DADOS OPERACIONAIS"]
-        if "CONSOLIDADO" in planilhas:
-            return planilhas["CONSOLIDADO"]
-        return next(iter(planilhas.values())) if planilhas else pd.DataFrame()
-
-    operacionais = _comparar_tabela_evolucao(
-        obter_operacionais(planilhas_atuais),
-        obter_operacionais(planilhas_anteriores),
-        "DADOS OPERACIONAIS",
-    )
-    controle = _comparar_tabela_evolucao(
-        planilhas_atuais.get("CONTROLE DE EXTRAÇÃO", pd.DataFrame()),
-        planilhas_anteriores.get("CONTROLE DE EXTRAÇÃO", pd.DataFrame()),
-        "CONTROLE DE EXTRAÇÃO",
-    )
-
-    atuais_tc = {
-        _valor_evolucao(valor)
-        for valor in obter_operacionais(planilhas_atuais).get(COLUNA_TC, pd.Series(dtype=object)).tolist()
-        if _valor_evolucao(valor)
-    }
-    anteriores_tc = {
-        _valor_evolucao(valor)
-        for valor in obter_operacionais(planilhas_anteriores).get(COLUNA_TC, pd.Series(dtype=object)).tolist()
-        if _valor_evolucao(valor)
-    }
-
-    detalhes = operacionais["detalhes"] + controle["detalhes"]
-    if detalhes:
-        detalhes_df = pd.DataFrame(detalhes).drop_duplicates().reset_index(drop=True)
-        detalhes_df = detalhes_df.sort_values(
-            ["TC", "ORIGEM", "ALTERAÇÃO", "TIPO", "REGISTRO", "CAMPO"],
+    detalhes_df = pd.DataFrame(detalhes)
+    if not detalhes_df.empty:
+        detalhes_df = detalhes_df.drop_duplicates().sort_values(
+            ["TC", "ALTERAÇÃO", "TIPO", "REGISTRO"],
             kind="stable",
         ).reset_index(drop=True)
     else:
@@ -3303,46 +3393,41 @@ def comparar_planilhas_evolucao(planilhas_atuais, planilhas_anteriores):
             "VERSÃO ANTERIOR", "VERSÃO ATUAL",
         ])
 
-    por_tipo = {}
-    for acao, conjunto in (
-        ("NOVOS", operacionais["adicionados"]),
-        ("REMOVIDOS", operacionais["removidos"]),
-    ):
-        for chave_item, _indice in conjunto:
-            tipo = operacionais["atual"].get((chave_item, _indice), operacionais["anterior"].get((chave_item, _indice), {})).get("tipo", "OUTROS")
-            por_tipo.setdefault(tipo, {"TIPO": tipo, "NOVOS": 0, "ALTERADOS": 0, "REMOVIDOS": 0})[acao] += 1
-    for _tc, tipo, _identificador in operacionais["alterados"]:
-        por_tipo.setdefault(tipo, {"TIPO": tipo, "NOVOS": 0, "ALTERADOS": 0, "REMOVIDOS": 0})["ALTERADOS"] += 1
-
-    # Inclui as mudanças do controle por instrumento sem misturá-las à contagem
-    # de empenhos, OBs, medições ou documentos operacionais.
-    controle_alterado_tcs = {
-        detalhe.get("TC") for detalhe in controle["detalhes"]
-        if detalhe.get("ALTERAÇÃO") == "CAMPO ALTERADO"
+    atuais_tc = {
+        _valor_evolucao(valor)
+        for valor in df_atual.get(COLUNA_TC, pd.Series(dtype=object)).tolist()
+        if _valor_evolucao(valor)
     }
-    alterados_tcs = {
-        tc for tc, _tipo, _identificador in operacionais["alterados"]
-    } | controle_alterado_tcs
-    # Inclusão/remoção de empenho, OB, medição ou documento também representa
-    # evolução do instrumento, desde que ele exista nas duas versões.
-    for conjunto in (operacionais["adicionados"], operacionais["removidos"]):
-        for chave_item, _indice in conjunto:
-            tc_item = chave_item[0]
-            if tc_item in atuais_tc and tc_item in anteriores_tc:
-                alterados_tcs.add(tc_item)
+    anteriores_tc = {
+        _valor_evolucao(valor)
+        for valor in df_anterior.get(COLUNA_TC, pd.Series(dtype=object)).tolist()
+        if _valor_evolucao(valor)
+    }
+
+    por_tipo = [
+        {"TIPO": tipo, "NOVOS": quantidade, "PENDÊNCIAS NOVAS": 0}
+        for tipo, quantidade in sorted(contagem_novos.items())
+    ]
+    if pendencias_novas:
+        por_tipo.append({
+            "TIPO": "PENDÊNCIA",
+            "NOVOS": 0,
+            "PENDÊNCIAS NOVAS": pendencias_novas,
+        })
 
     return {
         "novos_instrumentos": len(atuais_tc - anteriores_tc),
         "instrumentos_removidos": len(anteriores_tc - atuais_tc),
-        "instrumentos_atualizados": len(alterados_tcs),
+        "instrumentos_atualizados": len(tcs_com_novidades),
         "tcs_novos": sorted(atuais_tc - anteriores_tc),
         "tcs_removidos": sorted(anteriores_tc - atuais_tc),
-        "tcs_com_alteracoes": sorted(alterados_tcs),
-        "registros_novos": len(operacionais["adicionados"]),
-        "registros_alterados": len(operacionais["alterados"]),
-        "registros_removidos": len(operacionais["removidos"]),
+        "tcs_com_alteracoes": sorted(tcs_com_novidades),
+        "registros_novos": len(adicionados),
+        "registros_alterados": 0,
+        "registros_removidos": 0,
+        "pendencias_novas": pendencias_novas,
         "detalhes": detalhes_df,
-        "por_tipo": pd.DataFrame(list(por_tipo.values())),
+        "por_tipo": pd.DataFrame(por_tipo, columns=["TIPO", "NOVOS", "PENDÊNCIAS NOVAS"]),
         "sem_alteracoes": detalhes_df.empty,
     }
 
@@ -3636,7 +3721,7 @@ with st.sidebar:
     if _evolucao_consolidado is not None:
         st.caption(f"Comparação com: {_origem_versao_anterior}")
         st.write(
-            f"**{_evolucao_consolidado['instrumentos_atualizados']}** convênio(s) com alterações"
+            f"**{_evolucao_consolidado['instrumentos_atualizados']}** convênio(s) com novidades operacionais"
         )
         st.write(
             f"**{_evolucao_consolidado['novos_instrumentos']}** novo(s) convênio(s)  ·  "
@@ -3645,8 +3730,13 @@ with st.sidebar:
 
         _detalhes_evolucao = _evolucao_consolidado["detalhes"]
         _tcs_com_alteracoes = _evolucao_consolidado.get("tcs_com_alteracoes", [])
+        st.write(
+            f"**{_evolucao_consolidado.get('registros_novos', 0)}** novo(s) registro(s) operacional(is)  ·  "
+            f"**{_evolucao_consolidado.get('pendencias_novas', 0)}** nova(s) pendência(s)"
+        )
+
         if _tcs_com_alteracoes:
-            st.markdown("**Convênios com alterações**")
+            st.markdown("**Convênios com novidades operacionais**")
             for _tc_evolucao in _tcs_com_alteracoes:
                 _grupo_tc = _detalhes_evolucao[
                     _detalhes_evolucao["TC"].astype(str) == str(_tc_evolucao)
@@ -3665,7 +3755,7 @@ with st.sidebar:
                     if _nome_tc:
                         _rotulo_tc += f" — {_nome_tc}"
                 with st.expander(
-                    f"{_rotulo_tc} ({len(_grupo_tc)} alteração(ões))",
+                    f"{_rotulo_tc} ({len(_grupo_tc)} novidade(s))",
                     expanded=False,
                 ):
                     for _indice_alt, _alteracao in _grupo_tc.head(100).iterrows():
@@ -3673,27 +3763,27 @@ with st.sidebar:
                         _tipo_alt = texto(_alteracao.get("TIPO", ""))
                         _campo_alt = texto(_alteracao.get("CAMPO", ""))
                         _registro_alt = texto(_alteracao.get("REGISTRO", ""))
-                        if _acao_alt == "CAMPO ALTERADO":
-                            st.markdown(f"**{_tipo_alt} — {_campo_alt}**")
-                            if _registro_alt:
-                                st.caption(_registro_alt)
-                            st.markdown(
-                                f"**Anterior:** {texto(_alteracao.get('VERSÃO ANTERIOR', '')) or '—'}"
-                            )
-                            st.markdown(
-                                f"**Atual:** {texto(_alteracao.get('VERSÃO ATUAL', '')) or '—'}"
-                            )
-                        else:
-                            st.markdown(f"**{_acao_alt} — {_tipo_alt}**")
-                            if _registro_alt:
-                                st.caption(_registro_alt)
+                        _valor_anterior_alt = texto(_alteracao.get("VERSÃO ANTERIOR", ""))
+                        _valor_atual_alt = texto(_alteracao.get("VERSÃO ATUAL", ""))
+
+                        st.markdown(f"**{_acao_alt} — {_tipo_alt}**")
+                        if _registro_alt:
+                            st.caption(_registro_alt)
+
+                        if _acao_alt == "NOVA PENDÊNCIA":
+                            if _valor_anterior_alt:
+                                st.markdown(f"**Situação anterior:** {_valor_anterior_alt}")
+                            st.markdown(f"**Pendência identificada:** {_valor_atual_alt or 'Situação pendente'}")
+                        elif _valor_atual_alt:
+                            st.write(_valor_atual_alt)
                         st.divider()
+
                     if len(_grupo_tc) > 100:
                         st.caption(
-                            f"Exibidas 100 de {len(_grupo_tc)} alterações deste convênio."
+                            f"Exibidas 100 de {len(_grupo_tc)} novidades deste convênio."
                         )
         else:
-            st.success("Nenhum convênio existente apresentou alteração.")
+            st.success("Nenhum novo empenho, OB, medição, liquidação ou nova pendência identificado.")
 
         _tcs_novos = _evolucao_consolidado.get("tcs_novos", [])
         if _tcs_novos:
@@ -3706,11 +3796,10 @@ with st.sidebar:
                 for _tc_removido in _tcs_removidos:
                     st.write(f"TC {_tc_removido}")
 
-        with st.expander("Resumo das alterações por tipo de registro"):
+        with st.expander("Resumo das novidades operacionais"):
             st.write(
-                f"Registros novos: **{_evolucao_consolidado['registros_novos']}**  ·  "
-                f"Alterados: **{_evolucao_consolidado['registros_alterados']}**  ·  "
-                f"Removidos: **{_evolucao_consolidado['registros_removidos']}**"
+                f"Novos registros: **{_evolucao_consolidado.get('registros_novos', 0)}**  ·  "
+                f"Novas pendências: **{_evolucao_consolidado.get('pendencias_novas', 0)}**"
             )
             if not _evolucao_consolidado["por_tipo"].empty:
                 st.dataframe(
