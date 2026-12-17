@@ -4083,28 +4083,21 @@ with tab_individual:
         identificacao = nome or objeto or "Convênio"
         nomes_por_tc[tc] = f"{municipio} — TC {tc} — {identificacao}"
 
-    busca_tc_individual = st.text_input(
-        "Pesquisar pelo número do convênio / TC",
-        placeholder="Digite parte ou todo o número do instrumento",
-        key="busca_numero_tc_individual",
+    st.caption(
+        "Pesquise diretamente no campo abaixo: ao abrir a lista e digitar, "
+        "as opções serão filtradas pelo número do TC ou pela identificação do convênio."
     )
-    termo_busca_tc = re.sub(r"\D", "", texto(busca_tc_individual))
-    if termo_busca_tc:
-        lista_tcs_filtrada = [tc for tc in lista_tcs if termo_busca_tc in re.sub(r"\D", "", str(tc))]
-        if lista_tcs_filtrada:
-            st.caption(f"{len(lista_tcs_filtrada)} convênio(s) localizado(s).")
-        else:
-            st.warning("Nenhum convênio encontrado com esse número. A lista completa será exibida.")
-            lista_tcs_filtrada = lista_tcs
-    else:
-        lista_tcs_filtrada = lista_tcs
-
     tc_selecionado = st.selectbox(
-        "Município / convênio",
-        lista_tcs_filtrada,
+        "Pesquisar e selecionar município / convênio",
+        options=lista_tcs,
         format_func=lambda tc: nomes_por_tc.get(str(tc), str(tc)),
-        key="tc_individual_unico_v2",
+        index=None,
+        placeholder="Digite o número do TC (ex.: 96...) ou o município",
+        key="tc_individual_unico_v3",
     )
+    if tc_selecionado is None:
+        st.info("Digite parte do número do instrumento e selecione um convênio na lista.")
+        st.stop()
 
     ficha = obter_primeiro_registro(instrumentos, tc_selecionado)
     dados_tc = filtrar_tc(dados, tc_selecionado)
