@@ -1,4 +1,3 @@
-
 name: Preservar versão anterior do consolidado
 
 on:
@@ -18,7 +17,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ github.ref }}
 
       - name: Preservar a versão anterior da planilha
         env:
@@ -32,35 +30,39 @@ jobs:
           SOURCE_FILE="transferegov_publicacao/03_RESULTADOS/consolidado_instrumentos.xlsx"
           SNAPSHOT_FILE="transferegov_publicacao/03_RESULTADOS/consolidado_instrumentos_anterior.xlsx"
 
-          echo "Arquivo principal: $SOURCE_FILE"
-          echo "Arquivo de referência: $SNAPSHOT_FILE"
+          echo "Arquivo de origem: $SOURCE_FILE"
+          echo "Arquivo de destino: $SNAPSHOT_FILE"
+          echo "Evento: $EVENT_NAME"
+          echo "Branch: $BRANCH_NAME"
 
           if [[ ! -f "$SOURCE_FILE" ]]; then
-            echo "ERRO: o arquivo principal não foi encontrado neste caminho."
-            echo "Arquivos XLSX encontrados no repositório:"
-            find . -type f -iname '*.xlsx' -print || true
+            echo "ERRO: o arquivo oficial não foi encontrado no caminho esperado."
+            echo "Arquivos encontrados com esse nome:"
+            find . -type f -name 'consolidado_instrumentos.xlsx' -print || true
             exit 1
           fi
 
           if [[ "$EVENT_NAME" == "push" ]]; then
             BASE_SHA="$BEFORE_SHA"
           else
-            LAST_CHANGE="$(git log -1 --format=%H -- "$SOURCE_FILE" || true)"
+            LAST_CHANGE="$(git log --full-history -1 --format=%H -- "$SOURCE_FILE" || true)"
             if [[ -z "$LAST_CHANGE" ]]; then
-              echo "ERRO: não foi encontrado histórico para $SOURCE_FILE."
+              echo "ERRO: não foi encontrado commit que alterou $SOURCE_FILE."
               exit 1
             fi
+            echo "Último commit que alterou o consolidado: $LAST_CHANGE"
             BASE_SHA="$(git rev-parse "${LAST_CHANGE}^" 2>/dev/null || true)"
           fi
 
           if [[ -z "${BASE_SHA:-}" ]] || [[ "$BASE_SHA" =~ ^0+$ ]]; then
-            echo "Não existe commit anterior à atualização atual."
-            exit 0
+            echo "ERRO: não existe commit anterior válido para recuperar."
+            exit 1
           fi
+
+          echo "Commit-base da versão anterior: $BASE_SHA"
 
           if ! git cat-file -e "${BASE_SHA}:${SOURCE_FILE}" 2>/dev/null; then
             echo "ERRO: o commit anterior não contém $SOURCE_FILE."
-            echo "Commit consultado: $BASE_SHA"
             exit 1
           fi
 
@@ -68,11 +70,11 @@ jobs:
           git show "${BASE_SHA}:${SOURCE_FILE}" > "$SNAPSHOT_FILE"
 
           if [[ ! -s "$SNAPSHOT_FILE" ]]; then
-            echo "ERRO: a cópia da versão anterior ficou vazia."
+            echo "ERRO: a cópia anterior ficou vazia."
             exit 1
           fi
 
-          echo "Versão anterior recuperada do commit: $BASE_SHA"
+          echo "Versão anterior recuperada com sucesso."
           ls -lh "$SNAPSHOT_FILE"
 
           git config user.name "github-actions[bot]"
@@ -80,7 +82,7 @@ jobs:
           git add "$SNAPSHOT_FILE"
 
           if git diff --cached --quiet; then
-            echo "A referência anterior já está atualizada."
+            echo "A referência anterior já está atualizada; nenhuma alteração necessária."
             exit 0
           fi
 
