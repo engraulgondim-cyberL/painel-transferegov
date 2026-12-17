@@ -1,0 +1,72 @@
+name: Preservar versão anterior do consolidado
+
+on:
+  push:
+    paths:
+      - '03_RESULTADOS/consolidado_instrumentos.xlsx'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  preservar-versao-anterior:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar histórico completo do repositório
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Preservar a versão anterior da planilha
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          BRANCH_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SOURCE_FILE="03_RESULTADOS/consolidado_instrumentos.xlsx"
+          SNAPSHOT_FILE="03_RESULTADOS/consolidado_instrumentos_anterior.xlsx"
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            BASE_SHA="$BEFORE_SHA"
+          else
+            LAST_CHANGE="$(git log -1 --format=%H -- "$SOURCE_FILE" || true)"
+            if [[ -z "$LAST_CHANGE" ]]; then
+              echo "Ainda não existe histórico para $SOURCE_FILE."
+              exit 0
+            fi
+            BASE_SHA="$(git rev-parse "${LAST_CHANGE}^" 2>/dev/null || true)"
+          fi
+
+          if [[ -z "${BASE_SHA:-}" ]] || [[ "$BASE_SHA" =~ ^0+$ ]]; then
+            echo "Não existe versão anterior à atualização atual."
+            exit 0
+          fi
+
+          if ! git cat-file -e "${BASE_SHA}:${SOURCE_FILE}" 2>/dev/null; then
+            echo "A versão anterior não contém $SOURCE_FILE."
+            exit 0
+          fi
+
+          mkdir -p "$(dirname "$SNAPSHOT_FILE")"
+          git show "${BASE_SHA}:${SOURCE_FILE}" > "$SNAPSHOT_FILE"
+
+          if [[ ! -s "$SNAPSHOT_FILE" ]]; then
+            echo "A cópia anterior ficou vazia; cancelando."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$SNAPSHOT_FILE"
+
+          if git diff --cached --quiet; then
+            echo "A referência anterior já está atualizada."
+            exit 0
+          fi
+
+          git commit -m "Atualiza referência anterior do consolidado"
+          git push origin "HEAD:${BRANCH_NAME}"
