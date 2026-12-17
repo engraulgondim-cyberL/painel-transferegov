@@ -10,12 +10,17 @@ from pathlib import Path
 from datetime import timezone, timedelta
 from zoneinfo import ZoneInfo
 import io
+import json
 import itertools
 import re
 import subprocess
 import hashlib
+import os
 import textwrap
 import unicodedata
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
 
 import pandas as pd
 import streamlit as st
@@ -2701,45 +2706,229 @@ def obter_primeiro_registro(df, tc):
     return linhas.iloc[0] if not linhas.empty else pd.Series(dtype=object)
 
 
-def obter_versao_anterior_git(caminho_atual):
-    """Recupera a versão imediatamente anterior do Excel pelo histórico Git.
+def _configuracao_github_historico():
+    """Lê o repositório e a credencial opcional para consultar o histórico remoto."""
+    repositorio = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    branch = os.environ.get("GITHUB_BRANCH", "").strip()
 
-    Usa o histórico do próprio arquivo, não o commit anterior do repositório,
-    pois podem existir commits que alteram apenas o código do painel.
-    Retorna (bytes_anteriores, hash_commit) ou (None, None).
+    try:
+        repositorio = repositorio or str(
+            st.secrets.get("GITHUB_REPOSITORY", "")
+        ).strip()
+        token = token or str(st.secrets.get("GITHUB_TOKEN", "")).strip()
+        branch = branch or str(st.secrets.get("GITHUB_BRANCH", "")).strip()
+    except Exception:
+        # Secrets é opcional para repositórios públicos.
+        pass
+
+    # Repositório utilizado pelo painel da CEHAB. Pode ser sobrescrito em
+    # st.secrets ou nas variáveis de ambiente, sem editar o código.
+    repositorio = repositorio or "engraulgondim-cyberl/painel-transferegov"
+    return repositorio, token, branch
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def _consultar_historico_arquivo_github(
+    repositorio, caminho_repositorio, hash_atual, token="", branch=""
+):
+    """Encontra no GitHub a revisão anterior à versão XLSX carregada no painel.
+
+    Não presume que o último commit do repositório seja o commit do arquivo:
+    compara o conteúdo do Excel carregado com as revisões do próprio arquivo.
+    """
+    if not repositorio or "/" not in repositorio:
+        raise ValueError(
+            "Repositório GitHub inválido. Use usuario/repositorio."
+        )
+
+    parametros = {"path": caminho_repositorio, "per_page": "10"}
+    if branch:
+        parametros["sha"] = branch
+    url_commits = (
+        f"https://api.github.com/repos/{repositorio}/commits?"
+        f"{urlencode(parametros)}"
+    )
+
+    cabecalhos = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "CEHAB-Painel-TransfereGov",
+    }
+    if token:
+        cabecalhos["Authorization"] = f"Bearer {token}"
+
+    def requisitar(url, accept=None):
+        headers = dict(cabecalhos)
+        if accept:
+            headers["Accept"] = accept
+        requisicao = Request(url, headers=headers)
+        with urlopen(requisicao, timeout=18) as resposta:
+            return resposta.read()
+
+    try:
+        resposta = requisitar(url_commits)
+        commits = json.loads(resposta.decode("utf-8"))
+    except HTTPError as erro:
+        detalhe = ""
+        try:
+            detalhe = erro.read().decode("utf-8", errors="replace")[:500]
+        except Exception:
+            pass
+        if erro.code == 404:
+            raise RuntimeError(
+                "GitHub retornou 404. Verifique se o repositório e o caminho "
+                "do Excel estão corretos; se o repositório for privado, configure "
+                "GITHUB_TOKEN nos Secrets do Streamlit."
+            ) from erro
+        if erro.code == 403:
+            raise RuntimeError(
+                "GitHub bloqueou a consulta (403), possivelmente por limite de "
+                "requisições. Configure GITHUB_TOKEN nos Secrets do Streamlit. "
+                f"Detalhe: {detalhe}"
+            ) from erro
+        raise RuntimeError(
+            f"GitHub respondeu HTTP {erro.code}. {detalhe}"
+        ) from erro
+    except URLError as erro:
+        raise RuntimeError(
+            f"Não foi possível acessar a API do GitHub: {erro.reason}"
+        ) from erro
+
+    if not isinstance(commits, list):
+        raise RuntimeError("A API do GitHub não retornou uma lista de commits.")
+    if len(commits) < 2:
+        return None, None, (
+            "O GitHub encontrou menos de duas versões desse arquivo. "
+            "É necessário que a planilha tenha sido enviada em pelo menos dois commits."
+        )
+
+    caminho_url = quote(caminho_repositorio, safe="/")
+    revisoes_lidas = 0
+    erros_conteudo = []
+
+    # Identifica qual commit corresponde exatamente ao Excel que o Streamlit
+    # carregou. Isso também protege contra deploy atrasado ou commits recentes
+    # que ainda não tenham sido refletidos no aplicativo.
+    for indice, item in enumerate(commits):
+        sha = str(item.get("sha", "")).strip()
+        if not sha:
+            continue
+        url_conteudo = (
+            f"https://api.github.com/repos/{repositorio}/contents/"
+            f"{caminho_url}?ref={quote(sha, safe='')}"
+        )
+        try:
+            conteudo = requisitar(url_conteudo, "application/vnd.github.raw+json")
+            revisoes_lidas += 1
+            if hashlib.sha256(conteudo).hexdigest() == hash_atual:
+                if indice + 1 >= len(commits):
+                    return None, None, (
+                        "A versão carregada foi encontrada no histórico do GitHub, "
+                        "mas não há uma revisão anterior disponível."
+                    )
+                # O próximo commit da lista é a revisão cronologicamente anterior
+                # que alterou este mesmo arquivo.
+                sha_anterior = str(commits[indice + 1].get("sha", "")).strip()
+                url_anterior = (
+                    f"https://api.github.com/repos/{repositorio}/contents/"
+                    f"{caminho_url}?ref={quote(sha_anterior, safe='')}"
+                )
+                conteudo_anterior = requisitar(
+                    url_anterior, "application/vnd.github.raw+json"
+                )
+                return (
+                    conteudo_anterior,
+                    sha_anterior,
+                    "GitHub — revisão anterior do próprio consolidado",
+                )
+        except HTTPError as erro:
+            erros_conteudo.append(f"HTTP {erro.code} ao ler {sha[:8]}")
+        except (URLError, TimeoutError) as erro:
+            erros_conteudo.append(f"falha de rede ao ler {sha[:8]}: {erro}")
+
+    if erros_conteudo and revisoes_lidas == 0:
+        raise RuntimeError(
+            "Não foi possível recuperar o conteúdo das revisões do Excel pela "
+            "API do GitHub. " + "; ".join(erros_conteudo[:3])
+        )
+
+    raise RuntimeError(
+        "O Excel carregado pelo Streamlit não corresponde ao conteúdo de nenhuma "
+        "das 10 revisões mais recentes encontradas no GitHub para esse caminho. "
+        "Isso pode indicar caminho diferente, deploy desatualizado ou arquivo "
+        "carregado manualmente em vez da cópia do repositório."
+    )
+
+
+def obter_versao_anterior_git(caminho_atual, bytes_atuais=None):
+    """Recupera a revisão anterior do consolidado, priorizando a API do GitHub.
+
+    Retorna (bytes_anteriores, sha_commit, diagnóstico). O Git local fica como
+    alternativa para execuções fora do Streamlit Cloud.
     """
     if not caminho_atual:
-        return None, None
+        return None, None, "Caminho do consolidado não identificado."
+
+    diagnostico_github = "Histórico remoto não consultado."
+    try:
+        caminho = Path(caminho_atual).resolve()
+        raiz = PASTA_PROJETO.resolve()
+        try:
+            caminho_relativo = caminho.relative_to(raiz).as_posix()
+        except ValueError:
+            caminho_relativo = caminho.name
+
+        repositorio, token, branch = _configuracao_github_historico()
+        hash_atual = hashlib.sha256(bytes_atuais).hexdigest() if bytes_atuais else ""
+        if not hash_atual:
+            raise ValueError("Não foi possível calcular a identificação do Excel atual.")
+
+        conteudo, sha, diagnostico = _consultar_historico_arquivo_github(
+            repositorio,
+            caminho_relativo,
+            hash_atual,
+            token,
+            branch,
+        )
+        if conteudo:
+            return conteudo, sha, diagnostico
+        diagnostico_github = diagnostico
+    except Exception as erro:
+        diagnostico_github = str(erro)
+
+    # Fallback para instalações locais nas quais o repositório Git está presente.
     try:
         raiz_resultado = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
             cwd=str(PASTA_APP), capture_output=True, text=True, timeout=8,
             check=True,
         )
-        raiz = Path(raiz_resultado.stdout.strip()).resolve()
+        raiz_git = Path(raiz_resultado.stdout.strip()).resolve()
         caminho = Path(caminho_atual).resolve()
-        caminho_relativo = caminho.relative_to(raiz).as_posix()
-
+        caminho_relativo = caminho.relative_to(raiz_git).as_posix()
         historico = subprocess.run(
             ["git", "log", "--follow", "--format=%H", "-n", "2", "--", caminho_relativo],
-            cwd=str(raiz), capture_output=True, text=True, timeout=12,
+            cwd=str(raiz_git), capture_output=True, text=True, timeout=12,
             check=True,
         )
         commits = [linha.strip() for linha in historico.stdout.splitlines() if linha.strip()]
-        if len(commits) < 2:
-            return None, None
-
-        commit_anterior = commits[1]
-        arquivo_anterior = subprocess.run(
-            ["git", "show", f"{commit_anterior}:{caminho_relativo}"],
-            cwd=str(raiz), capture_output=True, timeout=20, check=True,
-        )
-        if not arquivo_anterior.stdout:
-            return None, None
-        return arquivo_anterior.stdout, commit_anterior
+        if len(commits) >= 2:
+            commit_anterior = commits[1]
+            arquivo_anterior = subprocess.run(
+                ["git", "show", f"{commit_anterior}:{caminho_relativo}"],
+                cwd=str(raiz_git), capture_output=True, timeout=20, check=True,
+            )
+            if arquivo_anterior.stdout:
+                return (
+                    arquivo_anterior.stdout,
+                    commit_anterior,
+                    "Histórico Git local — revisão anterior do consolidado",
+                )
     except Exception:
-        # Streamlit Cloud pode não disponibilizar o diretório .git no runtime.
-        return None, None
+        pass
+
+    return None, None, diagnostico_github
 
 
 def _valor_evolucao(valor):
@@ -3111,21 +3300,24 @@ except Exception as erro:
     st.stop()
 
 # Compara o arquivo atual com a revisão anterior do próprio Excel no GitHub.
-# Se o runtime não disponibilizar o histórico Git, usa a última leitura guardada
-# na sessão atual do Streamlit como alternativa.
+# A consulta remota funciona mesmo quando o Streamlit Cloud não disponibiliza .git.
+# A última leitura da sessão permanece como alternativa de contingência.
 _hash_consolidado_atual = hashlib.sha256(bytes_excel).hexdigest()
 _bytes_consolidado_anterior = None
 _origem_versao_anterior = ""
 _commit_versao_anterior = None
+_diagnostico_versao_anterior = ""
 
 if arquivo_upload is None and caminho_encontrado is not None:
     (
         _bytes_consolidado_anterior,
         _commit_versao_anterior,
-    ) = obter_versao_anterior_git(caminho_encontrado)
+        _diagnostico_versao_anterior,
+    ) = obter_versao_anterior_git(caminho_encontrado, bytes_excel)
     if _bytes_consolidado_anterior:
         _origem_versao_anterior = (
-            "Histórico Git — commit " + str(_commit_versao_anterior)[:8]
+            _diagnostico_versao_anterior
+            + " — commit " + str(_commit_versao_anterior)[:8]
         )
 
 if not _bytes_consolidado_anterior:
@@ -3355,10 +3547,18 @@ with st.sidebar:
     elif _erro_evolucao_consolidado:
         st.warning(f"Não foi possível comparar as versões: {_erro_evolucao_consolidado}")
     else:
-        st.info(
-            "Ainda não há uma versão anterior disponível para comparação. "
-            "Esta leitura será a referência para a próxima atualização."
-        )
+        if arquivo_upload is not None:
+            st.info(
+                "O consolidado foi carregado manualmente. Para recuperar a evolução "
+                "do arquivo no GitHub, deixe selecionada a fonte automática do repositório."
+            )
+        else:
+            st.info(
+                "Não foi possível recuperar uma versão anterior para comparação. "
+                "A leitura atual ficará como referência da sessão."
+            )
+            if _diagnostico_versao_anterior:
+                st.caption(f"Diagnóstico da consulta ao histórico: {_diagnostico_versao_anterior}")
 
     if nome_fonte_medicoes:
         st.caption(f"Fontes de medições externas: {nome_fonte_medicoes}")
