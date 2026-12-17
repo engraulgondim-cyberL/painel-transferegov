@@ -2,11 +2,124 @@ name: Preservar versão anterior do consolidado
 
 on:
   push:
+    branches:
+      - main
     paths:
       - 'transferegov_publicacao/03_RESULTADOS/consolidado_instrumentos.xlsx'
   workflow_dispatch:
 
 permissions:
+  contents: write
+
+concurrency:
+  group: preservar-consolidado-main
+  cancel-in-progress: false
+
+jobs:
+  preservar-versao-anterior:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar o histórico completo da branch main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Localizar e preservar a versão anterior
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SOURCE_FILE="transferegov_publicacao/03_RESULTADOS/consolidado_instrumentos.xlsx"
+          SNAPSHOT_FILE="transferegov_publicacao/03_RESULTADOS/consolidado_instrumentos_anterior.xlsx"
+
+          echo "=================================================="
+          echo "VERIFICAÇÃO DO REPOSITÓRIO"
+          echo "=================================================="
+          echo "Evento: ${EVENT_NAME}"
+          echo "Branch de trabalho: main"
+
+          # Garante que o trabalho use a ponta atual da main, e não
+          # um commit antigo associado à definição do workflow.
+          git fetch origin main --prune
+          git checkout -B main origin/main
+
+          HEAD_SHA="$(git rev-parse HEAD)"
+          echo "Commit atual da main: ${HEAD_SHA}"
+          echo "Arquivo oficial: ${SOURCE_FILE}"
+          echo "Arquivo de destino: ${SNAPSHOT_FILE}"
+
+          if [[ ! -f "${SOURCE_FILE}" ]]; then
+            echo "ERRO: arquivo oficial não encontrado na main."
+            echo "Arquivos com nome semelhante encontrados no repositório:"
+            find . -type f \( -name 'consolidado_instrumentos.xlsx' -o -name 'consolidado_instrumentos_anterior.xlsx' \) -print || true
+            exit 1
+          fi
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            BASE_SHA="${BEFORE_SHA:-}"
+            echo "Execução disparada por push. Commit anterior ao push: ${BASE_SHA}"
+          else
+            # Na execução manual, localiza o commit mais recente que alterou
+            # o Excel oficial e recupera o arquivo no primeiro pai desse commit.
+            LAST_CHANGE="$(git log --full-history -1 --format=%H -- "${SOURCE_FILE}" || true)"
+
+            if [[ -z "${LAST_CHANGE}" ]]; then
+              echo "ERRO: nenhum commit do histórico alterou ${SOURCE_FILE}."
+              exit 1
+            fi
+
+            echo "Último commit que alterou o Excel oficial: ${LAST_CHANGE}"
+            BASE_SHA="$(git rev-parse "${LAST_CHANGE}^1" 2>/dev/null || true)"
+          fi
+
+          if [[ -z "${BASE_SHA}" ]] || [[ "${BASE_SHA}" =~ ^0+$ ]]; then
+            echo "ERRO: não foi possível identificar um commit anterior válido."
+            exit 1
+          fi
+
+          echo "Commit usado para recuperar a versão anterior: ${BASE_SHA}"
+
+          if ! git cat-file -e "${BASE_SHA}:${SOURCE_FILE}" 2>/dev/null; then
+            echo "ERRO: o commit ${BASE_SHA} não contém ${SOURCE_FILE}."
+            echo "Não foi criada uma cópia para evitar gravar uma versão incorreta."
+            exit 1
+          fi
+
+          mkdir -p "$(dirname "${SNAPSHOT_FILE}")"
+          git show "${BASE_SHA}:${SOURCE_FILE}" > "${SNAPSHOT_FILE}"
+
+          if [[ ! -s "${SNAPSHOT_FILE}" ]]; then
+            echo "ERRO: o arquivo recuperado está vazio."
+            exit 1
+          fi
+
+          echo "=================================================="
+          echo "VERSÃO ANTERIOR RECUPERADA"
+          echo "=================================================="
+          ls -lh "${SNAPSHOT_FILE}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "${SNAPSHOT_FILE}"
+
+          if git diff --cached --quiet; then
+            echo "A cópia anterior já existe com o mesmo conteúdo. Nenhum commit necessário."
+            exit 0
+          fi
+
+          git commit -m "Atualiza referência anterior do consolidado"
+          git push origin main
+
+          echo "=================================================="
+          echo "CONCLUÍDO: versão anterior publicada na branch main."
+          echo "=================================================="
+
   contents: write
 
 jobs:
