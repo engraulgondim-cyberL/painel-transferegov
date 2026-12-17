@@ -1,4 +1,4 @@
-name: Preservar versão anterior do consolidado
+name: TESTE V2 - Preservar versão anterior do consolidado
 
 on:
   push:
