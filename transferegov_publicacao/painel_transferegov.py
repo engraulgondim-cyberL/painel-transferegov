@@ -15,6 +15,7 @@ import itertools
 import re
 import subprocess
 import hashlib
+import hmac
 import os
 import textwrap
 import unicodedata
@@ -75,6 +76,11 @@ CAMINHOS_PADRAO = [
     PASTA_APP / "consolidado_instrumentos.xlsx",
 ]
 
+CAMINHOS_REFERENCIA_ANTERIOR = [
+    PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos_anterior.xlsx",
+    PASTA_APP / "03_RESULTADOS" / "consolidado_instrumentos_anterior.xlsx",
+]
+
 CAMINHOS_MEDICOES_EXTERNAS = [
     PASTA_PROJETO / "03_RESULTADOS" / "medicoes_externas.xlsx",
     PASTA_APP / "03_RESULTADOS" / "medicoes_externas.xlsx",
@@ -90,6 +96,46 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+
+def senha_configurada_painel():
+    """Obtém a senha sem armazená-la no código ou no repositório."""
+    senha = os.environ.get("APP_PASSWORD", "").strip()
+    try:
+        senha = senha or str(st.secrets.get("APP_PASSWORD", "")).strip()
+    except Exception:
+        pass
+    return senha
+
+
+def exigir_autenticacao_painel():
+    """Bloqueia o painel até a senha configurada nos Secrets ser validada."""
+    if st.session_state.get("cehab_autenticado", False):
+        return
+
+    st.title("Painel Gerencial | TransfereGov")
+    st.subheader("Acesso restrito — CEHAB")
+    senha_configurada = senha_configurada_painel()
+    with st.form("form_login_cehab", clear_on_submit=False):
+        senha_digitada = st.text_input("Senha de acesso", type="password")
+        enviar = st.form_submit_button("Acessar painel", use_container_width=True)
+
+    if enviar:
+        if not senha_configurada:
+            st.error(
+                "A senha do painel ainda não foi configurada. Cadastre APP_PASSWORD "
+                "nos Secrets do Streamlit e reinicie o aplicativo."
+            )
+        elif hmac.compare_digest(senha_digitada, senha_configurada):
+            st.session_state["cehab_autenticado"] = True
+            st.rerun()
+        else:
+            st.error("Senha incorreta.")
+
+    st.stop()
+
+
+exigir_autenticacao_painel()
 
 
 # =============================================================================
@@ -2902,42 +2948,40 @@ def _consultar_historico_arquivo_github(
 
 
 def obter_versao_anterior_git(caminho_atual, bytes_atuais=None):
-    """Recupera a revisão anterior do consolidado, priorizando a API do GitHub.
+    """Recupera a revisão anterior usando snapshot local como fonte prioritária.
 
-    Retorna (bytes_anteriores, sha_commit, diagnóstico). O Git local fica como
-    alternativa para execuções fora do Streamlit Cloud.
+    O GitHub Actions mantém 03_RESULTADOS/consolidado_instrumentos_anterior.xlsx
+    antes de cada atualização do consolidado. Isso evita depender da API do
+    GitHub sem autenticação e do limite compartilhado de 60 requisições/hora.
+    A API remota só é usada como contingência quando GITHUB_TOKEN está presente.
     """
     if not caminho_atual:
         return None, None, "Caminho do consolidado não identificado."
 
-    diagnostico_github = "Histórico remoto não consultado."
-    try:
-        caminho = Path(caminho_atual).resolve()
-        raiz = PASTA_PROJETO.resolve()
+    hash_atual = hashlib.sha256(bytes_atuais).hexdigest() if bytes_atuais else ""
+    for caminho_snapshot in CAMINHOS_REFERENCIA_ANTERIOR:
         try:
-            caminho_relativo = caminho.relative_to(raiz).as_posix()
-        except ValueError:
-            caminho_relativo = caminho.name
+            if caminho_snapshot.exists():
+                conteudo_snapshot = caminho_snapshot.read_bytes()
+                if conteudo_snapshot and hashlib.sha256(conteudo_snapshot).hexdigest() != hash_atual:
+                    return (
+                        conteudo_snapshot,
+                        "snapshot-local",
+                        f"Arquivo de referência anterior: {caminho_snapshot}",
+                    )
+                if conteudo_snapshot:
+                    return (
+                        None,
+                        None,
+                        "O arquivo de referência anterior é idêntico ao consolidado atual.",
+                    )
+        except OSError as erro:
+            snapshot_erro = f"Não foi possível ler {caminho_snapshot}: {erro}"
+            break
+    else:
+        snapshot_erro = "Arquivo consolidado_instrumentos_anterior.xlsx não localizado."
 
-        repositorio, token, branch = _configuracao_github_historico()
-        hash_atual = hashlib.sha256(bytes_atuais).hexdigest() if bytes_atuais else ""
-        if not hash_atual:
-            raise ValueError("Não foi possível calcular a identificação do Excel atual.")
-
-        conteudo, sha, diagnostico = _consultar_historico_arquivo_github(
-            repositorio,
-            caminho_relativo,
-            hash_atual,
-            token,
-            branch,
-        )
-        if conteudo:
-            return conteudo, sha, diagnostico
-        diagnostico_github = diagnostico
-    except Exception as erro:
-        diagnostico_github = str(erro)
-
-    # Fallback para instalações locais nas quais o repositório Git está presente.
+    # O Git local continua disponível em execuções instaladas com o repositório.
     try:
         raiz_resultado = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
@@ -2968,7 +3012,41 @@ def obter_versao_anterior_git(caminho_atual, bytes_atuais=None):
     except Exception:
         pass
 
-    return None, None, diagnostico_github
+    # Não consulta a API anônima: no Streamlit Cloud o limite de 60/h é
+    # compartilhado pelo IP de saída e já causou bloqueios HTTP 403.
+    try:
+        _, token, _ = _configuracao_github_historico()
+    except Exception:
+        token = ""
+    if token and bytes_atuais:
+        try:
+            caminho = Path(caminho_atual).resolve()
+            raiz = PASTA_PROJETO.resolve()
+            try:
+                caminho_relativo = caminho.relative_to(raiz).as_posix()
+            except ValueError:
+                caminho_relativo = caminho.name
+            repositorio, token, branch = _configuracao_github_historico()
+            conteudo, sha, diagnostico = _consultar_historico_arquivo_github(
+                repositorio,
+                caminho_relativo,
+                hash_atual,
+                token,
+                branch,
+            )
+            if conteudo:
+                return conteudo, sha, diagnostico
+            diagnostico_remoto = diagnostico
+        except Exception as erro:
+            diagnostico_remoto = str(erro)
+    else:
+        diagnostico_remoto = (
+            "Consulta à API do GitHub não executada para evitar o limite público de "
+            "requisições. Configure o workflow de preservação do consolidado para "
+            "gerar automaticamente consolidado_instrumentos_anterior.xlsx."
+        )
+
+    return None, None, f"{snapshot_erro} {diagnostico_remoto}"
 
 
 def _valor_evolucao(valor):
@@ -3257,6 +3335,9 @@ def comparar_planilhas_evolucao(planilhas_atuais, planilhas_anteriores):
         "novos_instrumentos": len(atuais_tc - anteriores_tc),
         "instrumentos_removidos": len(anteriores_tc - atuais_tc),
         "instrumentos_atualizados": len(alterados_tcs),
+        "tcs_novos": sorted(atuais_tc - anteriores_tc),
+        "tcs_removidos": sorted(anteriores_tc - atuais_tc),
+        "tcs_com_alteracoes": sorted(alterados_tcs),
         "registros_novos": len(operacionais["adicionados"]),
         "registros_alterados": len(operacionais["alterados"]),
         "registros_removidos": len(operacionais["removidos"]),
@@ -3339,22 +3420,33 @@ except Exception as erro:
     st.error(f"Não foi possível ler a planilha: {erro}")
     st.stop()
 
-# Compara o arquivo atual com a revisão anterior do próprio Excel no GitHub.
-# A consulta remota funciona mesmo quando o Streamlit Cloud não disponibiliza .git.
-# A última leitura da sessão permanece como alternativa de contingência.
+# Compara o consolidado atual com o snapshot anterior mantido pelo GitHub Actions.
+# O upload manual também é comparado ao mesmo snapshot, quando disponível.
 _hash_consolidado_atual = hashlib.sha256(bytes_excel).hexdigest()
 _bytes_consolidado_anterior = None
 _origem_versao_anterior = ""
 _commit_versao_anterior = None
 _diagnostico_versao_anterior = ""
 
-if arquivo_upload is None and caminho_encontrado is not None:
+if caminho_encontrado is not None:
     (
         _bytes_consolidado_anterior,
         _commit_versao_anterior,
         _diagnostico_versao_anterior,
     ) = obter_versao_anterior_git(caminho_encontrado, bytes_excel)
-    if _bytes_consolidado_anterior:
+elif bytes_excel:
+    # O upload manual também pode ser comparado ao snapshot anterior do repositório.
+    caminho_referencia = PASTA_PROJETO / "03_RESULTADOS" / "consolidado_instrumentos.xlsx"
+    (
+        _bytes_consolidado_anterior,
+        _commit_versao_anterior,
+        _diagnostico_versao_anterior,
+    ) = obter_versao_anterior_git(caminho_referencia, bytes_excel)
+
+if _bytes_consolidado_anterior:
+    if _commit_versao_anterior == "snapshot-local":
+        _origem_versao_anterior = _diagnostico_versao_anterior
+    else:
         _origem_versao_anterior = (
             _diagnostico_versao_anterior
             + " — commit " + str(_commit_versao_anterior)[:8]
@@ -3533,77 +3625,111 @@ with st.sidebar:
     st.caption(f"Localização da fonte: {nome_fonte}")
     st.caption(f"Formato identificado: {formato}")
     st.caption(f"Convênios carregados: {instrumentos[COLUNA_TC].nunique()}")
-    _repo_diag, _token_diag, _branch_diag = _configuracao_github_historico()
+    _snapshot_disponivel = any(p.exists() for p in CAMINHOS_REFERENCIA_ANTERIOR)
     st.caption(
-        "Autenticação GitHub: "
-        + ("token detectado" if _token_diag else "token ausente")
+        "Referência anterior: "
+        + ("arquivo localizado" if _snapshot_disponivel else "aguardando criação no GitHub")
     )
 
     st.divider()
     st.subheader("Evolução dos dados")
     if _evolucao_consolidado is not None:
         st.caption(f"Comparação com: {_origem_versao_anterior}")
-        st.caption(
-            "Data registrada na versão anterior: "
-            f"{data_modificacao_excel(_bytes_consolidado_anterior)}"
+        st.write(
+            f"**{_evolucao_consolidado['instrumentos_atualizados']}** convênio(s) com alterações"
         )
         st.write(
-            f"**{_evolucao_consolidado['novos_instrumentos']}** novo(s) convênio(s)"
+            f"**{_evolucao_consolidado['novos_instrumentos']}** novo(s) convênio(s)  ·  "
+            f"**{_evolucao_consolidado['instrumentos_removidos']}** removido(s)"
         )
-        st.write(
-            f"**{_evolucao_consolidado['instrumentos_removidos']}** convênio(s) removido(s)"
-        )
-        st.write(
-            f"**{_evolucao_consolidado['instrumentos_atualizados']}** convênio(s) com alteração"
-        )
-        st.divider()
-        st.caption("Registros operacionais")
-        st.write(f"Novos: **{_evolucao_consolidado['registros_novos']}**")
-        st.write(f"Alterados: **{_evolucao_consolidado['registros_alterados']}**")
-        st.write(f"Removidos: **{_evolucao_consolidado['registros_removidos']}**")
 
-        if not _evolucao_consolidado["por_tipo"].empty:
-            with st.expander("Resumo por tipo de registro"):
+        _detalhes_evolucao = _evolucao_consolidado["detalhes"]
+        _tcs_com_alteracoes = _evolucao_consolidado.get("tcs_com_alteracoes", [])
+        if _tcs_com_alteracoes:
+            st.markdown("**Convênios com alterações**")
+            for _tc_evolucao in _tcs_com_alteracoes:
+                _grupo_tc = _detalhes_evolucao[
+                    _detalhes_evolucao["TC"].astype(str) == str(_tc_evolucao)
+                ].copy()
+                _ficha_tc = instrumentos[
+                    instrumentos[COLUNA_TC].astype(str) == str(_tc_evolucao)
+                ]
+                _rotulo_tc = f"TC {_tc_evolucao}"
+                if not _ficha_tc.empty:
+                    _linha_tc = _ficha_tc.iloc[0]
+                    _municipio_tc = extrair_municipio(
+                        _linha_tc, cadastro_externo, str(_tc_evolucao)
+                    )
+                    _nome_tc = texto(_linha_tc.get("NOME", ""))
+                    _rotulo_tc += f" — {_municipio_tc}" if _municipio_tc else ""
+                    if _nome_tc:
+                        _rotulo_tc += f" — {_nome_tc}"
+                with st.expander(
+                    f"{_rotulo_tc} ({len(_grupo_tc)} alteração(ões))",
+                    expanded=False,
+                ):
+                    for _indice_alt, _alteracao in _grupo_tc.head(100).iterrows():
+                        _acao_alt = texto(_alteracao.get("ALTERAÇÃO", ""))
+                        _tipo_alt = texto(_alteracao.get("TIPO", ""))
+                        _campo_alt = texto(_alteracao.get("CAMPO", ""))
+                        _registro_alt = texto(_alteracao.get("REGISTRO", ""))
+                        if _acao_alt == "CAMPO ALTERADO":
+                            st.markdown(f"**{_tipo_alt} — {_campo_alt}**")
+                            if _registro_alt:
+                                st.caption(_registro_alt)
+                            st.markdown(
+                                f"**Anterior:** {texto(_alteracao.get('VERSÃO ANTERIOR', '')) or '—'}"
+                            )
+                            st.markdown(
+                                f"**Atual:** {texto(_alteracao.get('VERSÃO ATUAL', '')) or '—'}"
+                            )
+                        else:
+                            st.markdown(f"**{_acao_alt} — {_tipo_alt}**")
+                            if _registro_alt:
+                                st.caption(_registro_alt)
+                        st.divider()
+                    if len(_grupo_tc) > 100:
+                        st.caption(
+                            f"Exibidas 100 de {len(_grupo_tc)} alterações deste convênio."
+                        )
+        else:
+            st.success("Nenhum convênio existente apresentou alteração.")
+
+        _tcs_novos = _evolucao_consolidado.get("tcs_novos", [])
+        if _tcs_novos:
+            with st.expander(f"Novos convênios ({len(_tcs_novos)})"):
+                for _tc_novo in _tcs_novos:
+                    st.write(f"TC {_tc_novo}")
+        _tcs_removidos = _evolucao_consolidado.get("tcs_removidos", [])
+        if _tcs_removidos:
+            with st.expander(f"Convênios removidos ({len(_tcs_removidos)})"):
+                for _tc_removido in _tcs_removidos:
+                    st.write(f"TC {_tc_removido}")
+
+        with st.expander("Resumo das alterações por tipo de registro"):
+            st.write(
+                f"Registros novos: **{_evolucao_consolidado['registros_novos']}**  ·  "
+                f"Alterados: **{_evolucao_consolidado['registros_alterados']}**  ·  "
+                f"Removidos: **{_evolucao_consolidado['registros_removidos']}**"
+            )
+            if not _evolucao_consolidado["por_tipo"].empty:
                 st.dataframe(
                     _evolucao_consolidado["por_tipo"],
                     use_container_width=True,
                     hide_index=True,
                 )
-
-        _detalhes_evolucao = _evolucao_consolidado["detalhes"]
-        if _evolucao_consolidado["sem_alteracoes"]:
-            st.success("Nenhuma diferença em relação à versão anterior.")
-        else:
-            st.caption(
-                f"Alterações identificadas: {len(_detalhes_evolucao)} ocorrência(s)."
-            )
-            with st.expander("Ver alterações detalhadas", expanded=False):
-                st.dataframe(
-                    _detalhes_evolucao.head(150),
-                    use_container_width=True,
-                    hide_index=True,
-                    height=350,
-                )
-                if len(_detalhes_evolucao) > 150:
-                    st.caption(
-                        "Exibindo as 150 primeiras ocorrências. "
-                        f"Total identificado: {len(_detalhes_evolucao)}."
-                    )
     elif _erro_evolucao_consolidado:
         st.warning(f"Não foi possível comparar as versões: {_erro_evolucao_consolidado}")
     else:
-        if arquivo_upload is not None:
+        if _diagnostico_versao_anterior:
             st.info(
-                "O consolidado foi carregado manualmente. Para recuperar a evolução "
-                "do arquivo no GitHub, deixe selecionada a fonte automática do repositório."
+                "A versão anterior ainda não está disponível. O painel precisa do "
+                "arquivo consolidado_instrumentos_anterior.xlsx, criado pelo workflow "
+                "de preservação do histórico no GitHub."
             )
+            st.caption(_diagnostico_versao_anterior)
         else:
-            st.info(
-                "Não foi possível recuperar uma versão anterior para comparação. "
-                "A leitura atual ficará como referência da sessão."
-            )
-            if _diagnostico_versao_anterior:
-                st.caption(f"Diagnóstico da consulta ao histórico: {_diagnostico_versao_anterior}")
+            st.info("A leitura atual será usada como referência até existir uma versão anterior.")
 
     if nome_fonte_medicoes:
         st.caption(f"Fontes de medições externas: {nome_fonte_medicoes}")
@@ -3957,11 +4083,27 @@ with tab_individual:
         identificacao = nome or objeto or "Convênio"
         nomes_por_tc[tc] = f"{municipio} — TC {tc} — {identificacao}"
 
+    busca_tc_individual = st.text_input(
+        "Pesquisar pelo número do convênio / TC",
+        placeholder="Digite parte ou todo o número do instrumento",
+        key="busca_numero_tc_individual",
+    )
+    termo_busca_tc = re.sub(r"\D", "", texto(busca_tc_individual))
+    if termo_busca_tc:
+        lista_tcs_filtrada = [tc for tc in lista_tcs if termo_busca_tc in re.sub(r"\D", "", str(tc))]
+        if lista_tcs_filtrada:
+            st.caption(f"{len(lista_tcs_filtrada)} convênio(s) localizado(s).")
+        else:
+            st.warning("Nenhum convênio encontrado com esse número. A lista completa será exibida.")
+            lista_tcs_filtrada = lista_tcs
+    else:
+        lista_tcs_filtrada = lista_tcs
+
     tc_selecionado = st.selectbox(
         "Município / convênio",
-        lista_tcs,
+        lista_tcs_filtrada,
         format_func=lambda tc: nomes_por_tc.get(str(tc), str(tc)),
-        key="tc_individual_unico",
+        key="tc_individual_unico_v2",
     )
 
     ficha = obter_primeiro_registro(instrumentos, tc_selecionado)
