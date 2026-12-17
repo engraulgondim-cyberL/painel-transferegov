@@ -2775,6 +2775,34 @@ def _consultar_historico_arquivo_github(
             detalhe = erro.read().decode("utf-8", errors="replace")[:500]
         except Exception:
             pass
+
+        limite = erro.headers.get("X-RateLimit-Limit", "não informado")
+        restante = erro.headers.get("X-RateLimit-Remaining", "não informado")
+        reset = erro.headers.get("X-RateLimit-Reset", "")
+        diagnostico_cota = (
+            f" Cota informada pelo GitHub: limite={limite}, "
+            f"restantes={restante}."
+        )
+        if reset:
+            try:
+                from datetime import datetime, timezone
+                horario_reset = datetime.fromtimestamp(
+                    int(reset), tz=timezone.utc
+                ).astimezone(FUSO_HORARIO_PAINEL)
+                diagnostico_cota += (
+                    " Próxima renovação indicada pelo GitHub: "
+                    f"{horario_reset.strftime('%d/%m/%Y às %H:%M')} (Recife)."
+                )
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+
+        if erro.code == 401:
+            raise RuntimeError(
+                "GitHub rejeitou GITHUB_TOKEN (HTTP 401). O token foi enviado, "
+                "mas é inválido, expirou ou não foi aceito. Gere um Fine-grained "
+                "token válido e conceda Contents: Read-only ao repositório. "
+                f"Detalhe: {detalhe}"
+            ) from erro
         if erro.code == 404:
             raise RuntimeError(
                 "GitHub retornou 404. Verifique se o repositório e o caminho "
@@ -2782,10 +2810,22 @@ def _consultar_historico_arquivo_github(
                 "GITHUB_TOKEN nos Secrets do Streamlit."
             ) from erro
         if erro.code == 403:
+            if token:
+                causa = (
+                    "O painel detectou GITHUB_TOKEN e enviou autenticação, mas "
+                    "o GitHub bloqueou a consulta. Verifique o cabeçalho de cota "
+                    "abaixo; se restantes=0, aguarde a renovação. Se a cota não "
+                    "estiver esgotada, confira se o token tem acesso ao repositório."
+                )
+            else:
+                causa = (
+                    "O painel NÃO detectou GITHUB_TOKEN nos Secrets/variáveis "
+                    "de ambiente do Streamlit. Cadastre-o como chave no nível "
+                    "principal dos Secrets e reinicie o aplicativo."
+                )
             raise RuntimeError(
-                "GitHub bloqueou a consulta (403), possivelmente por limite de "
-                "requisições. Configure GITHUB_TOKEN nos Secrets do Streamlit. "
-                f"Detalhe: {detalhe}"
+                f"GitHub bloqueou a consulta (HTTP 403). {causa}"
+                f"{diagnostico_cota} Detalhe: {detalhe}"
             ) from erro
         raise RuntimeError(
             f"GitHub respondeu HTTP {erro.code}. {detalhe}"
@@ -3493,6 +3533,11 @@ with st.sidebar:
     st.caption(f"Localização da fonte: {nome_fonte}")
     st.caption(f"Formato identificado: {formato}")
     st.caption(f"Convênios carregados: {instrumentos[COLUNA_TC].nunique()}")
+    _repo_diag, _token_diag, _branch_diag = _configuracao_github_historico()
+    st.caption(
+        "Autenticação GitHub: "
+        + ("token detectado" if _token_diag else "token ausente")
+    )
 
     st.divider()
     st.subheader("Evolução dos dados")
